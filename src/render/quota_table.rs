@@ -1,7 +1,7 @@
 use crate::domain::{
     ProviderQuota, ProviderQuotaSummary, PulseConfig, QuotaStyle, QuotaWindow, TerminalCaps,
     format_quota_percent, format_reset_countdown, has_valid_provider_quota, is_openai_provider_key,
-    pick_critical_window, prune_expired_provider_quota,
+    is_quota_window_expired, is_quota_window_recently_expired, pick_critical_window,
 };
 
 use super::context_bar::{Glyphs, ProgressBarStyle, create_progress_bar};
@@ -54,9 +54,32 @@ fn format_weekly_window_label(provider_label: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum TableWindowState<'a> {
+    Active(&'a QuotaWindow),
+    RecentlyExpired(&'a QuotaWindow),
+    Missing,
+}
+
+fn resolve_table_window_state(
+    win: Option<&QuotaWindow>,
+    observed_at_ms: i64,
+) -> TableWindowState<'_> {
+    let Some(w) = win else {
+        return TableWindowState::Missing;
+    };
+    if !is_quota_window_expired(w, observed_at_ms) {
+        TableWindowState::Active(w)
+    } else if is_quota_window_recently_expired(w, observed_at_ms) {
+        TableWindowState::RecentlyExpired(w)
+    } else {
+        TableWindowState::Missing
+    }
+}
+
 fn render_window_item(
     label: &str,
-    win: Option<&QuotaWindow>,
+    state: TableWindowState<'_>,
     observed_at_ms: i64,
     warn_thresh: f64,
     crit_thresh: f64,
@@ -66,35 +89,53 @@ fn render_window_item(
     let name_part = truncate_and_pad(label, 11);
     let colored_name = format!("{}{name_part}{RESET}", palette.cyan);
 
-    let Some(w) = win else {
-        let empty_bar = format!("{}[{}]{RESET}", palette.secondary, glyph.empty.repeat(6));
-        let missing_pct = format!("{}  --{RESET}", palette.secondary);
-        let missing_time = format!("{}      {RESET}", palette.secondary);
-        return format!("{colored_name} {empty_bar} {missing_pct} {missing_time}");
-    };
+    match state {
+        TableWindowState::Missing => {
+            let empty_bar = format!("{}[{}]{RESET}", palette.secondary, glyph.empty.repeat(6));
+            let missing_pct = format!("{}  --{RESET}", palette.secondary);
+            let missing_time = format!("{}      {RESET}", palette.secondary);
+            format!("{colored_name} {empty_bar} {missing_pct} {missing_time}")
+        }
+        TableWindowState::RecentlyExpired(w) => {
+            let pct = format_quota_percent(w.remaining_fraction);
+            let completed = ((pct as f64 / 100.0) * 6.0).round().clamp(0.0, 6.0) as usize;
+            let remaining = 6usize.saturating_sub(completed);
+            let bar_part = format!(
+                "{}[{}{}]{RESET}",
+                palette.secondary,
+                glyph.bar.repeat(completed),
+                glyph.empty.repeat(remaining)
+            );
+            let colored_pct = format!("{}{pct:>3}%{RESET}", palette.secondary);
+            let colored_time = format!("{}{:<6}{RESET}", palette.secondary, "~now");
+            format!("{colored_name} {bar_part} {colored_pct} {colored_time}")
+        }
+        TableWindowState::Active(w) => {
+            let pct = format_quota_percent(w.remaining_fraction);
+            let pct_color = quota_pct_color(pct, warn_thresh, crit_thresh, palette);
+            let bar_part = create_progress_bar(
+                pct as f64,
+                &ProgressBarStyle {
+                    default_color: palette.primary,
+                    width: 6,
+                    is_usage: false,
+                    warn_thresh,
+                    crit_thresh,
+                    palette,
+                    glyph,
+                },
+            );
+            let pct_str = format!("{pct:>3}%");
+            let colored_pct = format!("{pct_color}{pct_str}{RESET}");
 
-    let pct = format_quota_percent(w.remaining_fraction);
-    let pct_color = quota_pct_color(pct, warn_thresh, crit_thresh, palette);
-    let bar_part = create_progress_bar(
-        pct as f64,
-        &ProgressBarStyle {
-            default_color: palette.primary,
-            width: 6,
-            is_usage: false,
-            warn_thresh,
-            crit_thresh,
-            palette,
-            glyph,
-        },
-    );
-    let pct_str = format!("{pct:>3}%");
-    let colored_pct = format!("{pct_color}{pct_str}{RESET}");
+            let raw_time =
+                format_reset_countdown(w.reset_time_ms, observed_at_ms).unwrap_or_default();
+            let time_part = format!("{raw_time:<6}");
+            let colored_time = format!("{}{time_part}{RESET}", palette.secondary);
 
-    let raw_time = format_reset_countdown(w.reset_time_ms, observed_at_ms).unwrap_or_default();
-    let time_part = format!("{raw_time:<6}");
-    let colored_time = format!("{}{time_part}{RESET}", palette.secondary);
-
-    format!("{colored_name} {bar_part} {colored_pct} {colored_time}")
+            format!("{colored_name} {bar_part} {colored_pct} {colored_time}")
+        }
+    }
 }
 
 fn render_provider_quota_table(
@@ -109,13 +150,9 @@ fn render_provider_quota_table(
     let crit_thresh = config.thresholds.critical;
     let explicit_cols = term.columns.filter(|&c| c > 0).map(|c| c as usize);
 
-    let google = prune_expired_provider_quota(&summary.google, observed_at_ms);
-    let claude = prune_expired_provider_quota(&summary.claude, observed_at_ms);
-    let argon = prune_expired_provider_quota(&summary.argon, observed_at_ms);
-
     let g5 = render_window_item(
         "Google 5h",
-        google.five_hour.as_ref(),
+        resolve_table_window_state(summary.google.five_hour.as_ref(), observed_at_ms),
         observed_at_ms,
         warn_thresh,
         crit_thresh,
@@ -124,7 +161,7 @@ fn render_provider_quota_table(
     );
     let gw = render_window_item(
         "Google week",
-        google.weekly.as_ref(),
+        resolve_table_window_state(summary.google.weekly.as_ref(), observed_at_ms),
         observed_at_ms,
         warn_thresh,
         crit_thresh,
@@ -133,7 +170,7 @@ fn render_provider_quota_table(
     );
     let c5 = render_window_item(
         "Claude 5h",
-        claude.five_hour.as_ref(),
+        resolve_table_window_state(summary.claude.five_hour.as_ref(), observed_at_ms),
         observed_at_ms,
         warn_thresh,
         crit_thresh,
@@ -142,7 +179,7 @@ fn render_provider_quota_table(
     );
     let cw = render_window_item(
         "Claude week",
-        claude.weekly.as_ref(),
+        resolve_table_window_state(summary.claude.weekly.as_ref(), observed_at_ms),
         observed_at_ms,
         warn_thresh,
         crit_thresh,
@@ -155,7 +192,8 @@ fn render_provider_quota_table(
         format!("  {gw} {}{}{RESET} {cw}", palette.secondary, glyph.vbar),
     ];
 
-    let mut extra_providers: Vec<(String, ProviderQuota)> = vec![("Argon".to_string(), argon)];
+    let mut extra_providers: Vec<(String, &ProviderQuota)> =
+        vec![("Argon".to_string(), &summary.argon)];
     for extra in &summary.extras {
         if is_openai_provider_key(&extra.key) {
             continue;
@@ -168,18 +206,42 @@ fn render_provider_quota_table(
         {
             continue;
         }
-        extra_providers.push((
-            label,
-            prune_expired_provider_quota(&extra.quota, observed_at_ms),
-        ));
+        extra_providers.push((label, &extra.quota));
     }
 
     for (label, pq) in extra_providers {
-        match (pq.five_hour.as_ref(), pq.weekly.as_ref()) {
-            (Some(five), Some(week)) => {
+        let five_state = resolve_table_window_state(pq.five_hour.as_ref(), observed_at_ms);
+        let week_state = resolve_table_window_state(pq.weekly.as_ref(), observed_at_ms);
+        match (five_state, week_state) {
+            (TableWindowState::Missing, TableWindowState::Missing) => {}
+            (TableWindowState::Missing, week) => {
+                let ww = render_window_item(
+                    &format_weekly_window_label(&label),
+                    week,
+                    observed_at_ms,
+                    warn_thresh,
+                    crit_thresh,
+                    palette,
+                    glyph,
+                );
+                rows.push(format!("  {ww}"));
+            }
+            (five, TableWindowState::Missing) => {
                 let w5 = render_window_item(
                     &format!("{label} 5h"),
-                    Some(five),
+                    five,
+                    observed_at_ms,
+                    warn_thresh,
+                    crit_thresh,
+                    palette,
+                    glyph,
+                );
+                rows.push(format!("  {w5}"));
+            }
+            (five, week) => {
+                let w5 = render_window_item(
+                    &format!("{label} 5h"),
+                    five,
                     observed_at_ms,
                     warn_thresh,
                     crit_thresh,
@@ -188,7 +250,7 @@ fn render_provider_quota_table(
                 );
                 let ww = render_window_item(
                     &format_weekly_window_label(&label),
-                    Some(week),
+                    week,
                     observed_at_ms,
                     warn_thresh,
                     crit_thresh,
@@ -200,31 +262,6 @@ fn render_provider_quota_table(
                     palette.secondary, glyph.vbar
                 ));
             }
-            (None, Some(week)) => {
-                let ww = render_window_item(
-                    &format_weekly_window_label(&label),
-                    Some(week),
-                    observed_at_ms,
-                    warn_thresh,
-                    crit_thresh,
-                    palette,
-                    glyph,
-                );
-                rows.push(format!("  {ww}"));
-            }
-            (Some(five), None) => {
-                let w5 = render_window_item(
-                    &format!("{label} 5h"),
-                    Some(five),
-                    observed_at_ms,
-                    warn_thresh,
-                    crit_thresh,
-                    palette,
-                    glyph,
-                );
-                rows.push(format!("  {w5}"));
-            }
-            (None, None) => {}
         }
     }
 

@@ -172,12 +172,6 @@ fn parse_quota_window(entry: &Value, observed_at_ms: i64) -> Option<QuotaWindow>
     if map.get("disabled").and_then(Value::as_bool) == Some(true) {
         return None;
     }
-    let raw_fraction = map
-        .get("remaining_fraction")
-        .or_else(|| map.get("remainingFraction"))
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite())?;
-    let remaining_fraction = raw_fraction.clamp(0.0, 1.0);
     let reset_time_ms = parse_reset_time_ms(map.get("reset_time").or_else(|| map.get("resetTime")))
         .or_else(|| {
             map.get("reset_in_seconds")
@@ -186,6 +180,16 @@ fn parse_quota_window(entry: &Value, observed_at_ms: i64) -> Option<QuotaWindow>
                 .filter(|secs| secs.is_finite() && *secs > 0.0)
                 .map(|secs| observed_at_ms.saturating_add((secs * 1000.0).round() as i64))
         });
+    let fraction_val = map
+        .get("remaining_fraction")
+        .filter(|v| !v.is_null())
+        .or_else(|| map.get("remainingFraction").filter(|v| !v.is_null()));
+    let raw_fraction = match fraction_val {
+        Some(val) => val.as_f64().filter(|v| v.is_finite())?,
+        None if reset_time_ms.is_some() => 0.0,
+        None => return None,
+    };
+    let remaining_fraction = raw_fraction.clamp(0.0, 1.0);
     Some(QuotaWindow {
         remaining_fraction,
         reset_time_ms,

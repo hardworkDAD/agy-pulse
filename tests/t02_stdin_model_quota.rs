@@ -13,9 +13,9 @@ use agy_pulse::config::{
 };
 use agy_pulse::domain::{
     CriticalWindow, HostIdentity, ProviderQuota, ProviderQuotaSummary, PulseSnapshot, QuotaWindow,
-    QuotaWindowKind, format_quota_percent, format_reset_countdown, format_reset_duration,
-    has_valid_provider_quota, is_quota_window_expired, parse_iso8601_to_epoch_ms,
-    pick_critical_window,
+    QuotaWindowKind, RECENTLY_EXPIRED_QUOTA_GRACE_MS, format_quota_percent, format_reset_countdown,
+    format_reset_duration, has_valid_provider_quota, is_quota_window_expired,
+    is_quota_window_recently_expired, parse_iso8601_to_epoch_ms, pick_critical_window,
 };
 use agy_pulse::ingest::HostReader;
 use agy_pulse::platform::TerminalCaps;
@@ -1070,4 +1070,352 @@ fn quota_table_divider_never_exceeds_ultra_narrow_terminal_columns() {
             );
         }
     }
+}
+
+#[test]
+fn pure_domain_recently_expired_quota_grace_boundaries() {
+    let now_ms = 1_788_500_000_000_i64;
+    assert_eq!(RECENTLY_EXPIRED_QUOTA_GRACE_MS, 20 * 60 * 1000);
+
+    let future = QuotaWindow {
+        remaining_fraction: 0.42,
+        reset_time_ms: Some(now_ms + 1),
+    };
+    assert!(!is_quota_window_expired(&future, now_ms));
+    assert!(!is_quota_window_recently_expired(&future, now_ms));
+
+    let no_reset = QuotaWindow {
+        remaining_fraction: 0.42,
+        reset_time_ms: None,
+    };
+    assert!(!is_quota_window_expired(&no_reset, now_ms));
+    assert!(!is_quota_window_recently_expired(&no_reset, now_ms));
+
+    let just_at_reset = QuotaWindow {
+        remaining_fraction: 0.42,
+        reset_time_ms: Some(now_ms),
+    };
+    assert!(is_quota_window_expired(&just_at_reset, now_ms));
+    assert!(is_quota_window_recently_expired(&just_at_reset, now_ms));
+
+    let five_min_ago = QuotaWindow {
+        remaining_fraction: 0.42,
+        reset_time_ms: Some(now_ms - 5 * 60 * 1000),
+    };
+    assert!(is_quota_window_recently_expired(&five_min_ago, now_ms));
+
+    let exact_grace = QuotaWindow {
+        remaining_fraction: 0.0,
+        reset_time_ms: Some(now_ms - RECENTLY_EXPIRED_QUOTA_GRACE_MS),
+    };
+    assert!(is_quota_window_recently_expired(&exact_grace, now_ms));
+
+    let one_ms_past_grace = QuotaWindow {
+        remaining_fraction: 0.42,
+        reset_time_ms: Some(now_ms - RECENTLY_EXPIRED_QUOTA_GRACE_MS - 1),
+    };
+    assert!(is_quota_window_expired(&one_ms_past_grace, now_ms));
+    assert!(!is_quota_window_recently_expired(
+        &one_ms_past_grace,
+        now_ms
+    ));
+
+    let ancient = QuotaWindow {
+        remaining_fraction: 0.9,
+        reset_time_ms: parse_iso8601_to_epoch_ms("2020-01-01T00:00:00Z"),
+    };
+    assert!(!is_quota_window_recently_expired(&ancient, now_ms));
+
+    let min_i64 = QuotaWindow {
+        remaining_fraction: 0.5,
+        reset_time_ms: Some(i64::MIN),
+    };
+    assert!(is_quota_window_expired(&min_i64, now_ms));
+    assert!(!is_quota_window_recently_expired(&min_i64, now_ms));
+}
+
+#[test]
+fn e2e_omitempty_missing_remaining_fraction_parsing_and_rendering() {
+    let env = IsolatedEnv::new();
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let future_5h = epoch_secs_to_iso8601_utc(now_secs + 2 * 3600 + 20);
+    let future_week = epoch_secs_to_iso8601_utc(now_secs + 5 * 86_400 + 3600);
+
+    // 1) Omitted remaining_fraction with reset_time/reset_in_seconds -> 0.0 (critical red + compact 0%)
+    let payload_omitted = serde_json::json!({
+        "plan_tier": "Pro",
+        "quota": {
+            "gemini-5h": { "reset_time": future_5h, "reset_in_seconds": 7200 },
+            "gemini-weekly": { "remaining_fraction": 0.85, "reset_time": future_week },
+            "claude-5h": { "remaining_fraction": null, "reset_in_seconds": 3600 },
+            "claude-weekly": { "remainingFraction": null, "resetTime": future_5h },
+            "argon-5h": { "disabled": true, "reset_in_seconds": 3600 },
+            "argon-weekly": { "remaining_fraction": 0.60, "reset_in_seconds": 86400 }
+        }
+    })
+    .to_string();
+
+    let (snap, _) = HostReader::parse_stdin_fallback(&payload_omitted, &env.workspace_dir);
+    let q = snap.quota.as_ref().expect("quota summary expected");
+    assert_eq!(
+        q.google.five_hour.as_ref().map(|w| w.remaining_fraction),
+        Some(0.0)
+    );
+    assert!(
+        q.google
+            .five_hour
+            .as_ref()
+            .and_then(|w| w.reset_time_ms)
+            .is_some()
+    );
+    assert_eq!(
+        q.claude.five_hour.as_ref().map(|w| w.remaining_fraction),
+        Some(0.0)
+    );
+    assert_eq!(
+        q.claude.five_hour.as_ref().and_then(|w| w.reset_time_ms),
+        Some(snap.observed_at_ms + 3_600_000)
+    );
+    assert_eq!(
+        q.claude.weekly.as_ref().map(|w| w.remaining_fraction),
+        Some(0.0)
+    );
+    assert_eq!(
+        q.argon.five_hour, None,
+        "disabled window without remaining_fraction must still return None"
+    );
+
+    // Table mode: Google 5h renders critical 0% in red, Claude 5h renders 0% ~1h0m
+    fs::write(
+        env.workspace_dir.join("agy-pulse.config.json"),
+        serde_json::json!({ "display": { "quotaStyle": "table" } }).to_string(),
+    )
+    .unwrap();
+    let (code_tbl, out_tbl, err_tbl) = env.run_stdin(
+        &agy_pulse_bin(),
+        &payload_omitted,
+        &[("COLUMNS", "120"), ("AGY_PULSE_FORCE_UNICODE", "1")],
+    );
+    assert_eq!(code_tbl, 0);
+    assert_eq!(err_tbl, "");
+    let plain_tbl = strip_ansi(&out_tbl);
+    assert!(
+        plain_tbl.contains("Google 5h   [░░░░░░]   0% ~2h0m"),
+        "omitted remaining_fraction must render 0% with countdown:\n{plain_tbl}"
+    );
+    assert!(
+        out_tbl.contains("\x1b[31m[░░░░░░]\x1b[0m \x1b[31m  0%\x1b[0m"),
+        "0% must render in critical red:\n{out_tbl:?}"
+    );
+    assert!(
+        plain_tbl.contains("Claude 5h   [░░░░░░]   0% ~1h0m"),
+        "null remaining_fraction with reset_in_seconds must render 0% ~1h0m:\n{plain_tbl}"
+    );
+
+    // Compact mode: 0% Google 5h overrides 85% Google weekly
+    fs::write(
+        env.workspace_dir.join("agy-pulse.config.json"),
+        serde_json::json!({ "display": { "quotaStyle": "compact" } }).to_string(),
+    )
+    .unwrap();
+    let (code_cmp, out_cmp, err_cmp) = env.run_stdin(
+        &agy_pulse_bin(),
+        &payload_omitted,
+        &[("COLUMNS", "120"), ("AGY_PULSE_FORCE_UNICODE", "1")],
+    );
+    assert_eq!(code_cmp, 0);
+    assert_eq!(err_cmp, "");
+    let plain_cmp = strip_ansi(&out_cmp);
+    assert!(
+        plain_cmp.contains("Google: 0%"),
+        "compact mode must pick exhausted 0% 5h over 85% weekly:\n{plain_cmp}"
+    );
+
+    // 2) Empty / epoch-zero / invalid remaining_fraction payloads must NOT fabricate 0%
+    let payload_invalid = serde_json::json!({
+        "plan_tier": "Pro",
+        "quota": {
+            "gemini-5h": {},
+            "gemini-weekly": { "reset_time": "1970-01-01T00:00:00Z", "reset_in_seconds": 0 },
+            "claude-5h": { "remaining_fraction": "bad", "reset_in_seconds": 3600 },
+            "claude-weekly": { "disabled": true, "reset_in_seconds": 3600 }
+        }
+    })
+    .to_string();
+    let (snap_invalid, _) = HostReader::parse_stdin_fallback(&payload_invalid, &env.workspace_dir);
+    assert!(
+        snap_invalid.quota.is_none(),
+        "empty/epoch-zero/bad/disabled windows must not fabricate 0%: {:?}",
+        snap_invalid.quota
+    );
+
+    fs::write(
+        env.workspace_dir.join("agy-pulse.config.json"),
+        serde_json::json!({ "display": { "quotaStyle": "table" } }).to_string(),
+    )
+    .unwrap();
+    let (code_inv, out_inv, err_inv) = env.run_stdin(
+        &agy_pulse_bin(),
+        &payload_invalid,
+        &[("COLUMNS", "120"), ("AGY_PULSE_FORCE_UNICODE", "1")],
+    );
+    assert_eq!(code_inv, 0);
+    assert_eq!(err_inv, "");
+    let plain_inv = strip_ansi(&out_inv);
+    assert!(
+        !plain_inv.contains("Google 5h") && !plain_inv.contains("Claude 5h"),
+        "invalid quota windows must hide quota table:\n{plain_inv}"
+    );
+}
+
+#[test]
+fn e2e_recently_expired_quota_grace_renders_dimmed_pending_refresh_state() {
+    let env = IsolatedEnv::new();
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let expired_3m_ago = epoch_secs_to_iso8601_utc(now_secs - 3 * 60);
+    let expired_25m_ago = epoch_secs_to_iso8601_utc(now_secs - 25 * 60);
+    let future_5h = epoch_secs_to_iso8601_utc(now_secs + 3 * 3600 + 10 * 60 + 20);
+    let future_week = epoch_secs_to_iso8601_utc(now_secs + 5 * 86_400 + 4 * 3600 + 600);
+
+    // 1) Recently expired (3m ago) gemini-5h (0.42) + valid weekly -> dimmed ~now in Table, skipped in Compact
+    let payload_recent = serde_json::json!({
+        "plan_tier": "Pro",
+        "quota": {
+            "gemini-5h": { "remaining_fraction": 0.42, "reset_time": expired_3m_ago },
+            "gemini-weekly": { "remaining_fraction": 0.78, "reset_time": future_week },
+            "claude-5h": { "remaining_fraction": 0.55, "reset_time": future_5h },
+            "anthropic-weekly": { "remaining_fraction": 0.88, "reset_time": future_week }
+        }
+    })
+    .to_string();
+
+    fs::write(
+        env.workspace_dir.join("agy-pulse.config.json"),
+        serde_json::json!({ "display": { "quotaStyle": "table" } }).to_string(),
+    )
+    .unwrap();
+    let (code_tbl, out_tbl, err_tbl) = env.run_stdin(
+        &agy_pulse_bin(),
+        &payload_recent,
+        &[("COLUMNS", "120"), ("AGY_PULSE_FORCE_UNICODE", "1")],
+    );
+    assert_eq!(code_tbl, 0);
+    assert_eq!(err_tbl, "");
+    let plain_tbl = strip_ansi(&out_tbl);
+    assert!(
+        plain_tbl.contains("Google 5h   [███░░░]  42% ~now"),
+        "recently expired 5h must render pending-refresh ~now state:\n{plain_tbl}"
+    );
+    assert!(
+        !plain_tbl.contains("--"),
+        "recently expired 5h must not render --:\n{plain_tbl}"
+    );
+    assert!(
+        out_tbl.contains("\x1b[90m[███░░░]\x1b[0m \x1b[90m 42%\x1b[0m \x1b[90m~now  \x1b[0m"),
+        "recently expired 5h must use palette.secondary ANSI dim styling:\n{out_tbl:?}"
+    );
+
+    // Verify table rows align identically in display width
+    let table_rows: Vec<&str> = plain_tbl
+        .lines()
+        .filter(|l| l.contains("Google 5h") || l.contains("Google week"))
+        .collect();
+    assert_eq!(table_rows.len(), 2, "expected 2 table rows:\n{plain_tbl}");
+    assert_eq!(
+        ansi_display_width(table_rows[0]),
+        ansi_display_width(table_rows[1]),
+        "recently expired row must match normal row width:\n{plain_tbl}"
+    );
+
+    // Compact mode still ignores expired 5h and selects valid 78% weekly
+    fs::write(
+        env.workspace_dir.join("agy-pulse.config.json"),
+        serde_json::json!({ "display": { "quotaStyle": "compact" } }).to_string(),
+    )
+    .unwrap();
+    let (code_cmp, out_cmp, err_cmp) = env.run_stdin(
+        &agy_pulse_bin(),
+        &payload_recent,
+        &[("COLUMNS", "120"), ("AGY_PULSE_FORCE_UNICODE", "1")],
+    );
+    assert_eq!(code_cmp, 0);
+    assert_eq!(err_cmp, "");
+    let plain_cmp = strip_ansi(&out_cmp);
+    assert!(
+        plain_cmp.contains("Google: 78%"),
+        "compact mode must ignore recently expired 5h (42%) and pick valid weekly (78%):\n{plain_cmp}"
+    );
+
+    // ASCII fallback renders #/- and ~now for recently expired window
+    fs::write(
+        env.workspace_dir.join("agy-pulse.config.json"),
+        serde_json::json!({ "display": { "quotaStyle": "table" } }).to_string(),
+    )
+    .unwrap();
+    let (code_ascii, out_ascii, err_ascii) = env.run_stdin(
+        &agy_pulse_bin(),
+        &payload_recent,
+        &[("COLUMNS", "120"), ("AGY_PULSE_FORCE_ASCII", "1")],
+    );
+    assert_eq!(code_ascii, 0);
+    assert_eq!(err_ascii, "");
+    let plain_ascii = strip_ansi(&out_ascii);
+    assert!(
+        plain_ascii.contains("Google 5h   [###---]  42% ~now"),
+        "ASCII mode must render #/- bar and ~now:\n{plain_ascii}"
+    );
+
+    // 2) Combined case: omitempty missing remaining_fraction + recently expired 3m ago -> dimmed 0% ~now
+    let payload_combo = serde_json::json!({
+        "plan_tier": "Pro",
+        "quota": {
+            "gemini-5h": { "reset_time": expired_3m_ago },
+            "gemini-weekly": { "remaining_fraction": 0.78, "reset_time": future_week }
+        }
+    })
+    .to_string();
+    let (code_combo, out_combo, err_combo) = env.run_stdin(
+        &agy_pulse_bin(),
+        &payload_combo,
+        &[("COLUMNS", "120"), ("AGY_PULSE_FORCE_UNICODE", "1")],
+    );
+    assert_eq!(code_combo, 0);
+    assert_eq!(err_combo, "");
+    let plain_combo = strip_ansi(&out_combo);
+    assert!(
+        plain_combo.contains("Google 5h   [░░░░░░]   0% ~now"),
+        "omitempty + recently expired must render dimmed 0% ~now:\n{plain_combo}"
+    );
+    assert!(
+        out_combo.contains("\x1b[90m[░░░░░░]\x1b[0m \x1b[90m  0%\x1b[0m \x1b[90m~now  \x1b[0m"),
+        "omitempty + recently expired must use dimmed secondary styling:\n{out_combo:?}"
+    );
+
+    // 3) Beyond 20m grace (25m ago) -> reverts to `--`
+    let payload_old = serde_json::json!({
+        "plan_tier": "Pro",
+        "quota": {
+            "gemini-5h": { "remaining_fraction": 0.42, "reset_time": expired_25m_ago },
+            "gemini-weekly": { "remaining_fraction": 0.78, "reset_time": future_week }
+        }
+    })
+    .to_string();
+    let (code_old, out_old, err_old) = env.run_stdin(
+        &agy_pulse_bin(),
+        &payload_old,
+        &[("COLUMNS", "120"), ("AGY_PULSE_FORCE_UNICODE", "1")],
+    );
+    assert_eq!(code_old, 0);
+    assert_eq!(err_old, "");
+    let plain_old = strip_ansi(&out_old);
+    assert!(
+        plain_old.contains("Google 5h   [░░░░░░]   --"),
+        "window expired >20m must revert to --:\n{plain_old}"
+    );
 }

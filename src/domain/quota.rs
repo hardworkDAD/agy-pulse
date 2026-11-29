@@ -98,11 +98,25 @@ pub fn format_reset_countdown(reset_time_ms: Option<i64>, observed_at_ms: i64) -
     Some(format!("~{}", format_reset_duration(secs_left)))
 }
 
+/// Grace period (20 minutes) during which a recently expired quota window
+/// renders in a dimmed pending-refresh state (`~now`) in the statusline table
+/// instead of blanking out to `--` while waiting for the host CLI to refresh.
+pub const RECENTLY_EXPIRED_QUOTA_GRACE_MS: i64 = 20 * 60 * 1000;
+
 /// Returns `true` when a window has a `reset_time_ms` at or before `observed_at_ms`.
 pub fn is_quota_window_expired(window: &QuotaWindow, observed_at_ms: i64) -> bool {
     window
         .reset_time_ms
         .is_some_and(|reset_ms| reset_ms <= observed_at_ms)
+}
+
+/// Returns `true` when a window crossed `reset_time_ms` at or before `observed_at_ms`
+/// and is still within `RECENTLY_EXPIRED_QUOTA_GRACE_MS`.
+pub fn is_quota_window_recently_expired(window: &QuotaWindow, observed_at_ms: i64) -> bool {
+    window.reset_time_ms.is_some_and(|reset_ms| {
+        reset_ms <= observed_at_ms
+            && observed_at_ms.saturating_sub(reset_ms) <= RECENTLY_EXPIRED_QUOTA_GRACE_MS
+    })
 }
 
 /// Drop expired windows from a `ProviderQuota` relative to `observed_at_ms`.

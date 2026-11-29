@@ -22,9 +22,10 @@ pub use model::{
 pub use pricing::{ModelPricing, calculate_token_cost};
 pub use quota::{
     CriticalWindow, NamedProviderQuota, ProviderQuota, ProviderQuotaSummary, QuotaWindow,
-    QuotaWindowKind, format_quota_percent, format_reset_countdown, format_reset_duration,
-    has_valid_provider_quota, is_openai_provider_key, is_quota_window_expired,
-    parse_iso8601_to_epoch_ms, pick_critical_window, prune_expired_provider_quota,
+    QuotaWindowKind, RECENTLY_EXPIRED_QUOTA_GRACE_MS, format_quota_percent, format_reset_countdown,
+    format_reset_duration, has_valid_provider_quota, is_openai_provider_key,
+    is_quota_window_expired, is_quota_window_recently_expired, parse_iso8601_to_epoch_ms,
+    pick_critical_window, prune_expired_provider_quota,
 };
 pub use sync::{
     DeviceIdentity, LedgerSyncMeta, LocalMonthlyExport, LocalMonthlyExportMap, QuotaSnapshot,
