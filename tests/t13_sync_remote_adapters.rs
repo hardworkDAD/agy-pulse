@@ -410,6 +410,7 @@ fn seed_machine_a_and_sync_roundtrip(remote_cfg: RemoteConfig) {
             device_name: "laptop-a".to_string(),
             plan_tier: Some("Ultra".to_string()),
             observed_at_ms: ts_nov + 2_000,
+            changed_at_ms: None,
             quota: ProviderQuotaSummary {
                 google: ProviderQuota {
                     five_hour: Some(QuotaWindow {

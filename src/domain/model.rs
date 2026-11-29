@@ -1,4 +1,4 @@
-use super::quota::ProviderQuotaSummary;
+use super::quota::{ProviderQuotaSummary, QuotaFreshness};
 
 /// Pure in-memory domain value types representing a single statusline pulse snapshot.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -154,6 +154,7 @@ pub struct PulseSnapshot {
     pub dashboard_url: Option<String>,
     pub observed_at_ms: i64,
     pub quota: Option<ProviderQuotaSummary>,
+    pub quota_freshness: Option<QuotaFreshness>,
 }
 
 pub(super) const MODEL_DISPLAY_NAMES: &[(&str, &str)] = &[

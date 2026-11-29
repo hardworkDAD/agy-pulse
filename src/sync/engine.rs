@@ -364,6 +364,7 @@ fn push_inner(
             .read_local_account_quota_snapshot(account_id)?
             .map(|q| ManifestQuotaSnapshot {
                 observed_at_ms: q.observed_at_ms,
+                changed_at_ms: q.changed_at_ms,
                 quota: q.quota,
             });
 
@@ -537,12 +538,17 @@ fn pull_inner(
             )?;
 
             if let Some(ref q) = manifest.quota_snapshot {
+                let observed_at_ms = clamp_remote_timestamp_ms(q.observed_at_ms, now_ms);
+                let changed_at_ms = q
+                    .changed_at_ms
+                    .map(|ts| clamp_remote_timestamp_ms(ts, now_ms).min(observed_at_ms));
                 store.upsert_quota_snapshot(&QuotaSnapshot {
                     account_id: parts.account_id.clone(),
                     device_id: parts.device_id.clone(),
                     device_name: effective_device_name.clone(),
                     plan_tier: manifest.plan_tier.clone(),
-                    observed_at_ms: clamp_remote_timestamp_ms(q.observed_at_ms, now_ms),
+                    observed_at_ms,
+                    changed_at_ms,
                     quota: q.quota.clone(),
                 })?;
             }

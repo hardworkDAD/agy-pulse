@@ -1353,6 +1353,7 @@ fn t07_multi_account_device_overview_quotas_and_exports() {
             device_name: "work-mac".to_string(),
             plan_tier: Some("Google AI Ultra".to_string()),
             observed_at_ms: now - 600_000,
+            changed_at_ms: None,
             quota: ProviderQuotaSummary {
                 google: ProviderQuota {
                     five_hour: Some(QuotaWindow {
@@ -1372,6 +1373,7 @@ fn t07_multi_account_device_overview_quotas_and_exports() {
             device_name: "lab-linux".to_string(),
             plan_tier: Some("Google AI Ultra".to_string()),
             observed_at_ms: now - 60_000,
+            changed_at_ms: None,
             quota: ProviderQuotaSummary {
                 google: ProviderQuota {
                     five_hour: Some(QuotaWindow {
@@ -1394,6 +1396,7 @@ fn t07_multi_account_device_overview_quotas_and_exports() {
             device_name: "bob-win".to_string(),
             plan_tier: Some("Pro".to_string()),
             observed_at_ms: now - 120_000,
+            changed_at_ms: None,
             quota: ProviderQuotaSummary {
                 claude: ProviderQuota {
                     five_hour: Some(QuotaWindow {
@@ -1625,6 +1628,7 @@ fn t07_sync_remote_pull_throttle_offline_and_dashboard_html_hooks() {
             device_name: "device-alpha".to_string(),
             plan_tier: Some("Google AI Ultra".to_string()),
             observed_at_ms: now - 30_000,
+            changed_at_ms: None,
             quota: ProviderQuotaSummary {
                 google: ProviderQuota {
                     five_hour: Some(QuotaWindow {
@@ -2455,4 +2459,115 @@ fn t07_reads_and_sync_config_do_not_block_during_inflight_sync_write() {
     assert_eq!(json.status, 200);
 
     server.shutdown();
+}
+
+#[test]
+fn t07_dashboard_account_quota_exposes_changed_at_spend_since_change_and_pending_refresh_ui() {
+    use agy_pulse::domain::{ProviderQuota, ProviderQuotaSummary, QuotaSnapshot, QuotaWindow};
+    use agy_pulse::ledger::LedgerStore;
+
+    let env = IsolatedEnv::new();
+    let ledger_path = env.ledger_path();
+    let store = LedgerStore::open_at(&ledger_path).unwrap();
+    let local_device_id = store.local_device_id().unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let changed_ms = now - 8 * 60_000;
+    let observed_ms = now - 30_000;
+
+    store
+        .upsert_quota_snapshot(&QuotaSnapshot {
+            account_id: "alice@gmail.com".to_string(),
+            device_id: local_device_id.clone(),
+            device_name: "work-linux".to_string(),
+            plan_tier: Some("Pro".to_string()),
+            observed_at_ms: changed_ms,
+            changed_at_ms: None,
+            quota: ProviderQuotaSummary {
+                google: ProviderQuota {
+                    five_hour: Some(QuotaWindow {
+                        remaining_fraction: 0.75,
+                        reset_time_ms: Some(now - 3 * 60_000),
+                    }),
+                    weekly: Some(QuotaWindow {
+                        remaining_fraction: 0.80,
+                        reset_time_ms: Some(now + 4 * 86_400_000),
+                    }),
+                },
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    // Re-report unchanged quota 7.5m later -> observed_at_ms advances, changed_at_ms stays.
+    store
+        .upsert_quota_snapshot(&QuotaSnapshot {
+            account_id: "alice@gmail.com".to_string(),
+            device_id: local_device_id.clone(),
+            device_name: "work-linux".to_string(),
+            plan_tier: Some("Pro".to_string()),
+            observed_at_ms: observed_ms,
+            changed_at_ms: None,
+            quota: ProviderQuotaSummary {
+                google: ProviderQuota {
+                    five_hour: Some(QuotaWindow {
+                        remaining_fraction: 0.75,
+                        reset_time_ms: Some(now - 3 * 60_000),
+                    }),
+                    weekly: Some(QuotaWindow {
+                        remaining_fraction: 0.80,
+                        reset_time_ms: Some(now + 4 * 86_400_000),
+                    }),
+                },
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    drop(store);
+
+    // Insert 1 step before changed_ms and 2 steps after changed_ms.
+    {
+        let conn = rusqlite::Connection::open(&ledger_path).unwrap();
+        conn.execute(
+            "INSERT INTO telemetry_steps (
+               step_uid, conversation_id, gen_idx, entry_idx, step_index, ts_ms,
+               model, raw_model, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
+               cost_usd, source, account_id, device_id
+             ) VALUES
+               ('dash-before', 'c1', 0, 0, 1, ?1, 'Carbon', 'gemini-4-carbon', 1000, 0, 0, 100, 0.90, 'cli', 'alice@gmail.com', ?4),
+               ('dash-after-1', 'c1', 1, 0, 2, ?2, 'Carbon', 'gemini-4-carbon', 3000, 1000, 0, 400, 0.22, 'cli', 'alice@gmail.com', ?4),
+               ('dash-after-2', 'c1', 2, 0, 3, ?3, 'Carbon', 'gemini-4-carbon', 2000, 500, 0, 300, 0.13, 'cli', 'alice@gmail.com', ?4)",
+            rusqlite::params![changed_ms - 5_000, changed_ms + 60_000, changed_ms + 120_000, local_device_id],
+        )
+        .unwrap();
+    }
+
+    let missing_sync_cfg = env.home_dir.join("missing-sync.json");
+    let (_guard, port) = spawn_isolated_dashboard(&env, &missing_sync_cfg, &["--no-sync"]);
+
+    let ov: Value =
+        serde_json::from_str(&send_raw_http(port, "GET", "/api/overview?range=7d", &[]).body)
+            .unwrap();
+    let quotas = ov["accountQuotas"].as_array().unwrap();
+    assert_eq!(quotas.len(), 1);
+    let aq = &quotas[0];
+    assert_eq!(aq["accountId"], "alice@gmail.com");
+    assert_eq!(aq["observedAtMs"], observed_ms);
+    assert_eq!(aq["changedAtMs"], changed_ms);
+    assert!(
+        (aq["spendSinceChangeUsd"].as_f64().unwrap() - 0.35).abs() < 1e-9,
+        "unexpected spendSinceChangeUsd: {:?}",
+        aq["spendSinceChangeUsd"]
+    );
+    assert_eq!(aq["tokensSinceChange"], 7200);
+    assert_eq!(aq["stepsSinceChange"], 2);
+
+    // Embedded HTML contains pending-refresh grace and stale-spend banner hooks.
+    let html_res = send_raw_http(port, "GET", "/", &[]);
+    assert_eq!(html_res.status, 200);
+    assert!(html_res.body.contains("quota-pending"));
+    assert!(html_res.body.contains("quota-stale-banner"));
+    assert!(html_res.body.contains("pendingRefresh"));
+    assert!(html_res.body.contains("quotaStaleSpendSuffix"));
 }

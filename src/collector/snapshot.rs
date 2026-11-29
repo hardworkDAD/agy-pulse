@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::app::CollectedEnrichment;
-use crate::domain::{CostSnapshot, PulseConfig, PulseSnapshot};
+use crate::domain::{
+    CostSnapshot, PulseConfig, PulseSnapshot, QuotaFreshness, normalize_account_id,
+    quota_summaries_semantically_equal,
+};
 use crate::ingest::{HostReader, StdinLiveFields};
 use crate::platform;
 
@@ -137,6 +140,9 @@ pub fn sanitize_snapshot_f64(snapshot: &mut PulseSnapshot) {
             }
         }
     }
+    if let Some(ref mut qf) = snapshot.quota_freshness {
+        sanitize_f64_zero(&mut qf.spend_since_change_usd);
+    }
 }
 
 /// Sanitize floating-point fields in `PulseConfig` before JSON serialization.
@@ -263,13 +269,30 @@ pub fn merge_live_stdin_into_snapshot(
     out.observed_at_ms = live.snapshot.observed_at_ms;
     out.has_conversation_identity |= live.snapshot.has_conversation_identity;
 
+    let prev_account = cached
+        .snapshot
+        .host
+        .email
+        .as_deref()
+        .and_then(normalize_account_id);
+    let next_account = live
+        .snapshot
+        .host
+        .email
+        .as_deref()
+        .and_then(normalize_account_id);
+    let account_switched = matches!(
+        (&prev_account, &next_account),
+        (Some(prev), Some(next)) if prev != next
+    );
+
     if live.snapshot.host.conversation_id.is_some() {
         out.host.conversation_id = live.snapshot.host.conversation_id;
     }
     if live.snapshot.host.session_id.is_some() {
         out.host.session_id = live.snapshot.host.session_id;
     }
-    if live.snapshot.host.plan_tier.is_some() {
+    if account_switched || live.snapshot.host.plan_tier.is_some() {
         out.host.plan_tier = live.snapshot.host.plan_tier;
     }
     if live.snapshot.host.cycle_mode.is_some() {
@@ -310,8 +333,21 @@ pub fn merge_live_stdin_into_snapshot(
     if live.snapshot.terminal_width.is_some() {
         out.terminal_width = live.snapshot.terminal_width;
     }
-    if live.snapshot.quota.is_some() {
+    if account_switched {
         out.quota = live.snapshot.quota;
+        out.quota_freshness = None;
+    } else if let Some(live_quota) = live.snapshot.quota {
+        let changed = out
+            .quota
+            .as_ref()
+            .is_none_or(|old| !quota_summaries_semantically_equal(old, &live_quota));
+        out.quota = Some(live_quota);
+        if changed {
+            out.quota_freshness = Some(QuotaFreshness {
+                changed_at_ms: out.observed_at_ms,
+                ..Default::default()
+            });
+        }
     }
     if live.snapshot.turn_cache_metrics.is_some() {
         out.turn_cache_metrics = live.snapshot.turn_cache_metrics;
@@ -447,11 +483,128 @@ mod tests {
                 today_usd: Some(f64::INFINITY),
                 ..Default::default()
             },
+            quota_freshness: Some(QuotaFreshness {
+                changed_at_ms: 1_000,
+                spend_since_change_usd: f64::NAN,
+                tokens_since_change: 500,
+                steps_since_change: 2,
+            }),
             ..Default::default()
         };
         sanitize_snapshot_f64(&mut snap);
         assert_eq!(snap.output_speed_tok_s, None);
         assert_eq!(snap.cost.today_usd, None);
+        assert_eq!(
+            snap.quota_freshness
+                .as_ref()
+                .map(|f| f.spend_since_change_usd),
+            Some(0.0)
+        );
         assert!(serde_json::to_vec(&snap).is_ok());
+    }
+
+    #[test]
+    fn merge_live_stdin_clears_quota_and_plan_tier_on_account_switch_and_resets_freshness_on_change()
+     {
+        use crate::domain::{HostIdentity, ProviderQuota, ProviderQuotaSummary, QuotaWindow};
+
+        let cached_quota = ProviderQuotaSummary {
+            google: ProviderQuota {
+                five_hour: Some(QuotaWindow {
+                    remaining_fraction: 0.80,
+                    reset_time_ms: Some(2_000_000_000_000),
+                }),
+                weekly: None,
+            },
+            ..Default::default()
+        };
+        let cached = CollectedStatuslineSnapshot {
+            schema_version: COLLECTOR_SNAPSHOT_SCHEMA_VERSION,
+            updated_at_ms: 1_999_999_000_000,
+            conversation_key: "conv-acct".to_string(),
+            workspace_dir: PathBuf::from("/tmp/proj-a"),
+            enabled: true,
+            snapshot: PulseSnapshot {
+                has_conversation_identity: true,
+                host: HostIdentity {
+                    email: Some("alice@example.com".to_string()),
+                    plan_tier: Some("Google AI Ultra".to_string()),
+                    ..Default::default()
+                },
+                quota: Some(cached_quota.clone()),
+                quota_freshness: Some(QuotaFreshness {
+                    changed_at_ms: 1_999_998_500_000,
+                    spend_since_change_usd: 0.45,
+                    tokens_since_change: 50_000,
+                    steps_since_change: 3,
+                }),
+                ..Default::default()
+            },
+            config: PulseConfig::default(),
+        };
+
+        // 1) Switching to Bob without quota/plan_tier must NOT bleed Alice's quota, freshness, or plan_tier.
+        let bob_no_quota = serde_json::json!({
+            "conversation_id": "conv-acct",
+            "email": "bob@example.com"
+        })
+        .to_string();
+        let merged_bob =
+            merge_live_stdin_into_snapshot(&cached, &bob_no_quota, Path::new("/tmp/proj-a"));
+        assert_eq!(merged_bob.host.email.as_deref(), Some("bob@example.com"));
+        assert_eq!(merged_bob.host.plan_tier, None);
+        assert_eq!(merged_bob.quota, None);
+        assert_eq!(merged_bob.quota_freshness, None);
+
+        // 2) Case-insensitive same account ("Alice@Example.com") with unchanged quota preserves freshness.
+        let alice_same_quota = serde_json::json!({
+            "conversation_id": "conv-acct",
+            "email": "Alice@Example.com",
+            "quota": {
+                "gemini-5h": { "remaining_fraction": 0.80, "reset_time": 2_000_000_000_000_i64 }
+            }
+        })
+        .to_string();
+        let merged_same =
+            merge_live_stdin_into_snapshot(&cached, &alice_same_quota, Path::new("/tmp/proj-a"));
+        assert_eq!(
+            merged_same.host.plan_tier.as_deref(),
+            Some("Google AI Ultra")
+        );
+        assert_eq!(merged_same.quota, Some(cached_quota));
+        assert_eq!(
+            merged_same
+                .quota_freshness
+                .as_ref()
+                .map(|f| f.changed_at_ms),
+            Some(1_999_998_500_000)
+        );
+
+        // 3) Same account with genuinely changed quota immediately resets freshness spend to 0.
+        let alice_new_quota = serde_json::json!({
+            "conversation_id": "conv-acct",
+            "email": "alice@example.com",
+            "quota": {
+                "gemini-5h": { "remaining_fraction": 0.72, "reset_time": 2_000_000_000_000_i64 }
+            }
+        })
+        .to_string();
+        let merged_changed =
+            merge_live_stdin_into_snapshot(&cached, &alice_new_quota, Path::new("/tmp/proj-a"));
+        assert_eq!(
+            merged_changed
+                .quota
+                .as_ref()
+                .and_then(|q| q.google.five_hour.as_ref())
+                .map(|w| w.remaining_fraction),
+            Some(0.72)
+        );
+        let qf = merged_changed
+            .quota_freshness
+            .as_ref()
+            .expect("freshness reset expected");
+        assert_eq!(qf.changed_at_ms, merged_changed.observed_at_ms);
+        assert_eq!(qf.spend_since_change_usd, 0.0);
+        assert_eq!(qf.steps_since_change, 0);
     }
 }

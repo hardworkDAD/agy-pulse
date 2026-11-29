@@ -529,16 +529,15 @@ pub(crate) fn collect_statusline_enrichment(
         .as_deref()
         .and_then(domain::normalize_account_id)
         .filter(|acct| acct != domain::UNASSIGNED_ACCOUNT_ID);
-    let has_valid_quota = ingest
-        .snapshot
-        .quota
-        .as_ref()
-        .is_some_and(|q| domain::has_valid_provider_quota(q, ingest.snapshot.observed_at_ms));
+    let has_displayable_quota =
+        ingest.snapshot.quota.as_ref().is_some_and(|q| {
+            domain::has_displayable_provider_quota(q, ingest.snapshot.observed_at_ms)
+        });
     if (ingest.snapshot.has_conversation_identity
         || show_daily
         || show_weekly
         || active_account.is_some()
-        || has_valid_quota)
+        || has_displayable_quota)
         && Instant::now() < pipeline_deadline
     {
         let (default_account, device_name_hint) = platform::read_sync_identity_hints();
@@ -644,7 +643,7 @@ pub(crate) fn collect_statusline_enrichment(
                 l_roll_ms = t_l_roll.elapsed().as_millis() as u64;
 
                 if !ledger_write_busy
-                    && has_valid_quota
+                    && has_displayable_quota
                     && Instant::now() < pipeline_deadline
                     && let Some(ref quota) = ingest.snapshot.quota
                     && let Ok(local_device_id) = store.local_device_id()
@@ -664,12 +663,32 @@ pub(crate) fn collect_statusline_enrichment(
                         device_name: resolved_device_name.clone(),
                         plan_tier: plan_tier.clone(),
                         observed_at_ms: ingest.snapshot.observed_at_ms,
+                        changed_at_ms: None,
                         quota: quota.clone(),
                     };
-                    if let Err(err) = store.upsert_quota_snapshot(&qs)
-                        && err.is_busy()
-                    {
-                        ledger_write_busy = true;
+                    match store.upsert_quota_snapshot_returning_changed_at(&qs) {
+                        Ok(changed_at_ms) => {
+                            let (spend_since_change_usd, tokens_since_change, steps_since_change) =
+                                if changed_at_ms < ingest.snapshot.observed_at_ms
+                                    && Instant::now() < pipeline_deadline
+                                {
+                                    store
+                                        .query_local_spend_since(&quota_account_id, changed_at_ms)
+                                        .unwrap_or((0.0, 0, 0))
+                                } else {
+                                    (0.0, 0, 0)
+                                };
+                            ingest.snapshot.quota_freshness = Some(domain::QuotaFreshness {
+                                changed_at_ms,
+                                spend_since_change_usd,
+                                tokens_since_change,
+                                steps_since_change,
+                            });
+                        }
+                        Err(err) if err.is_busy() => {
+                            ledger_write_busy = true;
+                        }
+                        Err(_) => {}
                     }
                     if !ledger_write_busy {
                         let _ = store.upsert_sync_device(

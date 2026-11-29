@@ -262,6 +262,10 @@ pub struct AccountQuotaOverview {
     pub account_id: String,
     pub plan_tier: Option<String>,
     pub observed_at_ms: i64,
+    pub changed_at_ms: i64,
+    pub spend_since_change_usd: f64,
+    pub tokens_since_change: u64,
+    pub steps_since_change: u64,
     pub reporter_device_id: String,
     pub reporter_device_name: String,
     pub quota: ProviderQuotaSummary,
@@ -2473,10 +2477,18 @@ fn aggregate_overview(input: OverviewBuildInput<'_>) -> Result<LedgerOverview, L
                 .plan_tier
                 .clone()
                 .or_else(|| info.and_then(|i| i.plan_tiers.get(&q.account_id).cloned()));
+            let changed_at_ms = q.effective_changed_at_ms();
+            let (spend_since_change_usd, tokens_since_change, steps_since_change) =
+                super::sync::query_account_spend_since(conn, &q.account_id, changed_at_ms)
+                    .unwrap_or((0.0, 0, 0));
             AccountQuotaOverview {
                 account_id: q.account_id,
                 plan_tier,
                 observed_at_ms: q.observed_at_ms,
+                changed_at_ms,
+                spend_since_change_usd,
+                tokens_since_change,
+                steps_since_change,
                 reporter_device_id: q.device_id,
                 reporter_device_name,
                 quota: q.quota,

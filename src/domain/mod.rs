@@ -21,11 +21,15 @@ pub use model::{
 };
 pub use pricing::{ModelPricing, calculate_token_cost};
 pub use quota::{
-    CriticalWindow, NamedProviderQuota, ProviderQuota, ProviderQuotaSummary, QuotaWindow,
-    QuotaWindowKind, RECENTLY_EXPIRED_QUOTA_GRACE_MS, format_quota_percent, format_reset_countdown,
-    format_reset_duration, has_valid_provider_quota, is_openai_provider_key,
-    is_quota_window_expired, is_quota_window_recently_expired, parse_iso8601_to_epoch_ms,
-    pick_critical_window, prune_expired_provider_quota,
+    CriticalWindow, NamedProviderQuota, ProviderQuota, ProviderQuotaSummary,
+    QUOTA_STALE_HINT_IMMEDIATE_SPEND_USD, QUOTA_STALE_HINT_MIN_AGE_MS,
+    QUOTA_STALE_HINT_MIN_SPEND_USD, QuotaFreshness, QuotaWindow, QuotaWindowKind,
+    RECENTLY_EXPIRED_QUOTA_GRACE_MS, format_quota_percent, format_reset_countdown,
+    format_reset_duration, format_unchanged_age, has_displayable_provider_quota,
+    has_valid_provider_quota, is_openai_provider_key, is_quota_window_expired,
+    is_quota_window_recently_expired, parse_iso8601_to_epoch_ms, pick_critical_window,
+    pick_recently_expired_window, prune_expired_provider_quota, quota_summaries_semantically_equal,
+    should_show_quota_stale_hint,
 };
 pub use sync::{
     DeviceIdentity, LedgerSyncMeta, LocalMonthlyExport, LocalMonthlyExportMap, QuotaSnapshot,

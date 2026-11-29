@@ -411,6 +411,7 @@ fn ledger_sync_devices_and_pending_changes_behave_accurately() {
             device_name: "local-box".to_string(),
             plan_tier: Some("Ultra".to_string()),
             observed_at_ms: ts1,
+            changed_at_ms: None,
             quota: ProviderQuotaSummary {
                 google: ProviderQuota {
                     five_hour: Some(QuotaWindow {
@@ -686,6 +687,7 @@ fn two_machine_cli_sync_dry_run_push_pull_status_and_prune_device() {
                 device_name: "dev-alpha".to_string(),
                 plan_tier: Some("Ultra".to_string()),
                 observed_at_ms: ts_a,
+                changed_at_ms: None,
                 quota: ProviderQuotaSummary {
                     google: ProviderQuota {
                         five_hour: Some(QuotaWindow {
@@ -917,6 +919,7 @@ fn sync_bg_exits_zero_and_records_redacted_error_when_remote_unreachable() {
             device_name: "bg-err-node".to_string(),
             plan_tier: Some("Pro".to_string()),
             observed_at_ms: ts,
+            changed_at_ms: None,
             quota: ProviderQuotaSummary::default(),
         })
         .unwrap();

@@ -10,7 +10,7 @@ use crate::platform;
 use super::LedgerError;
 
 pub(super) const DEFAULT_LEDGER_FILENAME: &str = "agy-pulse-ledger.sqlite";
-pub const LEDGER_SCHEMA_VERSION: &str = "4";
+pub const LEDGER_SCHEMA_VERSION: &str = "5";
 pub(super) const DEFAULT_BUSY_TIMEOUT_MS: u64 = 3000;
 pub(super) const DEFAULT_BUSY_RETRIES: u32 = 15;
 pub(super) const STATUSLINE_BUSY_BUDGET_MS: u64 = 350;
@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS quota_snapshots (
   device_name TEXT NOT NULL,
   plan_tier TEXT,
   observed_at_ms INTEGER NOT NULL,
+  changed_at_ms INTEGER,
   quota_json TEXT NOT NULL,
   PRIMARY KEY (account_id, device_id)
 );
@@ -291,12 +292,18 @@ fn ensure_schema(
                 "TEXT NOT NULL DEFAULT 'unassigned'",
             ),
             ("telemetry_steps", "device_id", "TEXT NOT NULL DEFAULT ''"),
+            ("quota_snapshots", "changed_at_ms", "INTEGER"),
         ] {
             if !has_table_column(&tx, table, col)? {
                 let alter_sql = format!("ALTER TABLE {table} ADD COLUMN {col} {col_def};");
                 tx.execute_batch(&alter_sql)?;
             }
         }
+
+        tx.execute(
+            "UPDATE quota_snapshots SET changed_at_ms = observed_at_ms WHERE changed_at_ms IS NULL",
+            [],
+        )?;
 
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_steps_source ON telemetry_steps(source);

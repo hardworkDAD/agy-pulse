@@ -280,6 +280,8 @@ pub fn key_belongs_to_device(prefix: &str, key: &str, target_device_id: &str) ->
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ManifestQuotaSnapshot {
     pub observed_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_at_ms: Option<i64>,
     pub quota: ProviderQuotaSummary,
 }
 

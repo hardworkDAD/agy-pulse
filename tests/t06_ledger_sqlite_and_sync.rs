@@ -216,6 +216,7 @@ fn t06_domain_sync_types_and_platform_identity() {
         device_name: "lab-ubuntu".to_string(),
         plan_tier: Some("Google AI Ultra".to_string()),
         observed_at_ms: 1_795_699_950_000,
+        changed_at_ms: Some(1_795_699_900_000),
         quota: ProviderQuotaSummary {
             google: ProviderQuota {
                 five_hour: Some(QuotaWindow {
@@ -378,7 +379,7 @@ fn t06_schema_v3_to_v4_migration_backfills_and_is_idempotent() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "4");
+    assert_eq!(version, "5");
 
     // Existing rows preserved and backfilled.
     let (db_acct, db_dev): (String, String) = conn
@@ -1056,6 +1057,7 @@ fn t06_quota_snapshots_upsert_and_query_latest_per_account() {
             device_name: "laptop".to_string(),
             plan_tier: Some("Pro".to_string()),
             observed_at_ms: now_ms + 500,
+            changed_at_ms: None,
             quota: make_quota(0.45),
         })
         .unwrap();
@@ -1066,6 +1068,7 @@ fn t06_quota_snapshots_upsert_and_query_latest_per_account() {
             device_name: "workstation".to_string(),
             plan_tier: Some("Google AI Ultra".to_string()),
             observed_at_ms: now_ms + 2_000,
+            changed_at_ms: None,
             quota: make_quota(0.88),
         })
         .unwrap();
@@ -1077,6 +1080,7 @@ fn t06_quota_snapshots_upsert_and_query_latest_per_account() {
             device_name: "workstation".to_string(),
             plan_tier: None,
             observed_at_ms: now_ms + 1_000,
+            changed_at_ms: None,
             quota: make_quota(0.11),
         })
         .unwrap();
@@ -1089,6 +1093,7 @@ fn t06_quota_snapshots_upsert_and_query_latest_per_account() {
             device_name: "bob-2".to_string(),
             plan_tier: None,
             observed_at_ms: now_ms + 3_000,
+            changed_at_ms: None,
             quota: make_quota(0.20),
         })
         .unwrap();
@@ -1099,6 +1104,7 @@ fn t06_quota_snapshots_upsert_and_query_latest_per_account() {
             device_name: "bob-1".to_string(),
             plan_tier: Some("Pro".to_string()),
             observed_at_ms: now_ms + 3_000,
+            changed_at_ms: None,
             quota: make_quota(0.77),
         })
         .unwrap();
@@ -1551,4 +1557,187 @@ fn t06_rolling_cost_preserves_daily_spend_on_clock_regression_and_post_reset_wee
         "expected week_usd=2.75 (2.00 post-reset + 0.75 current turn), got {}",
         r_week_post.week_usd
     );
+}
+
+#[test]
+fn t06_quota_changed_at_ms_v4_to_v5_migration_preservation_and_spend_since() {
+    let temp = TempDir::new().unwrap();
+    let ledger_path = temp.path().join("agy-pulse-ledger.sqlite");
+    let t1 = local_ms(2026, 11, 29, 10, 0, 0);
+    let reset_5h = t1 + 5 * 3_600_000;
+
+    let make_quota = |frac: f64, reset_ms: i64| ProviderQuotaSummary {
+        google: ProviderQuota {
+            five_hour: Some(QuotaWindow {
+                remaining_fraction: frac,
+                reset_time_ms: Some(reset_ms),
+            }),
+            weekly: None,
+        },
+        ..Default::default()
+    };
+
+    // 1) Simulate a pre-existing v4 database (quota_snapshots WITHOUT changed_at_ms column).
+    {
+        let conn = Connection::open(&ledger_path).unwrap();
+        let q_json = serde_json::to_string(&make_quota(0.88, reset_5h)).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE ingested_dbs (
+               conversation_id TEXT PRIMARY KEY, db_path TEXT NOT NULL, sig TEXT NOT NULL,
+               last_synced_ms INTEGER NOT NULL, workspace TEXT, branch TEXT, created_at_ms INTEGER,
+               cascade_id TEXT, parent_conversation_id TEXT, root_conversation_id TEXT,
+               db_mtime_ms INTEGER NOT NULL, source TEXT NOT NULL DEFAULT 'cli',
+               account_id TEXT NOT NULL DEFAULT 'unassigned', device_id TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE telemetry_steps (
+               step_uid TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, gen_idx INTEGER NOT NULL,
+               entry_idx INTEGER NOT NULL, step_index INTEGER, ts_ms INTEGER NOT NULL,
+               model TEXT NOT NULL, raw_model TEXT, input_tokens INTEGER NOT NULL DEFAULT 0,
+               cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+               output_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0,
+               stream_sec REAL, ttft_sec REAL, valid_stream INTEGER NOT NULL DEFAULT 0,
+               valid_ttft INTEGER NOT NULL DEFAULT 0, parent_conversation_id TEXT,
+               root_conversation_id TEXT, workspace TEXT, branch TEXT,
+               source TEXT NOT NULL DEFAULT 'cli', account_id TEXT NOT NULL DEFAULT 'unassigned',
+               device_id TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE rolling_cost_cursors (
+               cursor_id TEXT PRIMARY KEY, cascade_root_id TEXT, baseline REAL NOT NULL,
+               week_baseline REAL NOT NULL, week_start_ms INTEGER NOT NULL, total REAL NOT NULL,
+               last_observed_cost REAL NOT NULL, ts_ms INTEGER NOT NULL,
+               db_total_anchor REAL NOT NULL DEFAULT 0, db_week_total_anchor REAL NOT NULL DEFAULT 0
+             );
+             CREATE TABLE sync_devices (
+               account_id TEXT NOT NULL, device_id TEXT NOT NULL, device_name TEXT NOT NULL,
+               is_local INTEGER NOT NULL DEFAULT 0, last_seen_ms INTEGER NOT NULL DEFAULT 0,
+               plan_tier TEXT, PRIMARY KEY (account_id, device_id)
+             );
+             CREATE TABLE quota_snapshots (
+               account_id TEXT NOT NULL, device_id TEXT NOT NULL, device_name TEXT NOT NULL,
+               plan_tier TEXT, observed_at_ms INTEGER NOT NULL, quota_json TEXT NOT NULL,
+               PRIMARY KEY (account_id, device_id)
+             );
+             CREATE TABLE sync_chunk_state (
+               account_id TEXT NOT NULL, device_id TEXT NOT NULL, month_key TEXT NOT NULL,
+               direction TEXT NOT NULL, content_sha256 TEXT NOT NULL, updated_at_ms INTEGER NOT NULL,
+               PRIMARY KEY (account_id, device_id, month_key, direction)
+             );
+             INSERT INTO ledger_meta (key, value) VALUES ('schema_version', '4');
+             INSERT INTO ledger_meta (key, value) VALUES ('local_device_id', 'dev_local_v4');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO quota_snapshots (account_id, device_id, device_name, plan_tier, observed_at_ms, quota_json)
+             VALUES ('alice@example.com', 'dev_local_v4', 'v4-host', 'Pro', ?1, ?2)",
+            params![t1, q_json],
+        )
+        .unwrap();
+    }
+
+    // Opening via LedgerStore upgrades v4 -> v5 and backfills changed_at_ms = observed_at_ms.
+    let store = LedgerStore::open_at(&ledger_path).expect("upgrade v4 -> v5");
+    let local_snap = store
+        .read_local_account_quota_snapshot("alice@example.com")
+        .unwrap()
+        .expect("backfilled snapshot");
+    assert_eq!(local_snap.observed_at_ms, t1);
+    assert_eq!(local_snap.changed_at_ms, Some(t1));
+
+    // 2) Re-reporting semantically identical quota (even with +/-1s reset jitter) at T2 preserves changed_at_ms = T1.
+    let t2 = t1 + 5 * 60_000;
+    let changed_at_t2 = store
+        .upsert_quota_snapshot_returning_changed_at(&QuotaSnapshot {
+            account_id: "alice@example.com".to_string(),
+            device_id: "dev_local_v4".to_string(),
+            device_name: "v4-host".to_string(),
+            plan_tier: Some("Pro".to_string()),
+            observed_at_ms: t2,
+            changed_at_ms: None,
+            quota: make_quota(0.88, reset_5h + 1_000),
+        })
+        .unwrap();
+    assert_eq!(changed_at_t2, t1);
+    let snap_after_t2 = store
+        .read_local_account_quota_snapshot("alice@example.com")
+        .unwrap()
+        .unwrap();
+    assert_eq!(snap_after_t2.observed_at_ms, t2);
+    assert_eq!(snap_after_t2.changed_at_ms, Some(t1));
+
+    // 3) Multi-device freshness preference:
+    //    Remote device changed to 0.72 at T1 + 3m (observed T1 + 3m), while local device
+    //    re-reported stale 0.88 at T2 = T1 + 5m (changed T1). Latest account quota must pick
+    //    the device with the newer value change (T1 + 3m > T1)!
+    let t_remote_change = t1 + 3 * 60_000;
+    store
+        .upsert_quota_snapshot(&QuotaSnapshot {
+            account_id: "alice@example.com".to_string(),
+            device_id: "dev_remote_fresh".to_string(),
+            device_name: "remote-box".to_string(),
+            plan_tier: Some("Pro".to_string()),
+            observed_at_ms: t_remote_change,
+            changed_at_ms: Some(t_remote_change),
+            quota: make_quota(0.72, reset_5h),
+        })
+        .unwrap();
+    let latest = store.query_latest_account_quotas().unwrap();
+    assert_eq!(latest.len(), 1);
+    assert_eq!(latest[0].device_id, "dev_remote_fresh");
+    assert_eq!(latest[0].changed_at_ms, Some(t_remote_change));
+    assert!(
+        (latest[0]
+            .quota
+            .google
+            .five_hour
+            .as_ref()
+            .unwrap()
+            .remaining_fraction
+            - 0.72)
+            .abs()
+            < 1e-9
+    );
+
+    // 4) Local spend since T1 counts ONLY local steps with ts_ms > T1.
+    {
+        let conn = Connection::open(&ledger_path).unwrap();
+        conn.execute(
+            "INSERT INTO telemetry_steps (
+               step_uid, conversation_id, gen_idx, entry_idx, step_index, ts_ms,
+               model, raw_model, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
+               cost_usd, source, account_id, device_id
+             ) VALUES
+               ('s-before', 'c1', 0, 0, 1, ?1, 'Carbon', 'gemini-4-carbon', 1000, 0, 0, 200, 0.50, 'cli', 'alice@example.com', 'dev_local_v4'),
+               ('s-after-1', 'c1', 1, 0, 2, ?2, 'Carbon', 'gemini-4-carbon', 2000, 500, 0, 300, 0.25, 'cli', 'alice@example.com', 'dev_local_v4'),
+               ('s-after-2', 'c1', 2, 0, 3, ?3, 'Carbon', 'gemini-4-carbon', 1500, 500, 0, 200, 0.20, 'cli', 'alice@example.com', 'dev_local_v4'),
+               ('s-remote', 'c2', 0, 0, 1, ?3, 'Carbon', 'gemini-4-carbon', 9000, 0, 0, 900, 1.50, 'cli', 'alice@example.com', 'dev_remote_fresh')",
+            params![t1 - 1_000, t1 + 30_000, t1 + 90_000],
+        )
+        .unwrap();
+    }
+    let (local_cost, local_tokens, local_steps) = store
+        .query_local_spend_since("alice@example.com", t1)
+        .unwrap();
+    assert!(
+        (local_cost - 0.45).abs() < 1e-9,
+        "got local_cost={local_cost}"
+    );
+    assert_eq!(local_tokens, (2000 + 500 + 300) + (1500 + 500 + 200));
+    assert_eq!(local_steps, 2);
+
+    // 5) Genuine local quota value drop at T3 advances changed_at_ms to T3.
+    let t3 = t1 + 10 * 60_000;
+    let changed_at_t3 = store
+        .upsert_quota_snapshot_returning_changed_at(&QuotaSnapshot {
+            account_id: "alice@example.com".to_string(),
+            device_id: "dev_local_v4".to_string(),
+            device_name: "v4-host".to_string(),
+            plan_tier: Some("Pro".to_string()),
+            observed_at_ms: t3,
+            changed_at_ms: None,
+            quota: make_quota(0.64, reset_5h),
+        })
+        .unwrap();
+    assert_eq!(changed_at_t3, t3);
 }

@@ -545,7 +545,7 @@ pub fn render_statusline(
     }
 
     if let Some(quota_block) =
-        render_quota_section(snapshot, config, term, &palette, &glyph, &divider)
+        render_quota_section(snapshot, config, term, text, &palette, &glyph, &divider)
         && !quota_block.is_empty()
     {
         lines.push(quota_block);

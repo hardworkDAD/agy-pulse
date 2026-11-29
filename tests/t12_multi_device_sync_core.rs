@@ -289,6 +289,7 @@ fn t12_two_machine_multi_account_sync_privacy_and_statusline_isolation() {
             device_name: "laptop-a".to_string(),
             plan_tier: Some("Enterprise".to_string()),
             observed_at_ms: ts_nov + 2_000,
+            changed_at_ms: None,
             quota: sample_quota(0.84, ts_nov + 3_600_000),
         })
         .unwrap();
@@ -299,6 +300,7 @@ fn t12_two_machine_multi_account_sync_privacy_and_statusline_isolation() {
             device_name: "laptop-a".to_string(),
             plan_tier: Some("Google AI Ultra".to_string()),
             observed_at_ms: ts_nov + 3_000,
+            changed_at_ms: None,
             quota: sample_quota(0.41, ts_nov + 7_200_000),
         })
         .unwrap();
@@ -1267,6 +1269,7 @@ fn t12_sync_both_dedup_accounts_incremental_steps_and_clock_skew_clamp() {
         updated_at_ms: far_future,
         quota_snapshot: Some(agy_pulse::sync::ManifestQuotaSnapshot {
             observed_at_ms: far_future,
+            changed_at_ms: None,
             quota: sample_quota(0.99, far_future + 3_600_000),
         }),
         chunks: Default::default(),
@@ -1499,4 +1502,86 @@ fn t12_pull_concurrent_overwrite_retry_and_persistent_mismatch_isolation() {
         "warning should identify failing device/chunk: {}",
         outcome.warnings[0]
     );
+}
+
+#[test]
+fn t12_sync_preserves_quota_changed_at_ms_and_handles_legacy_manifest_without_field() {
+    let remote_dir = TempDir::new().unwrap();
+    let remote = LocalDirRemote::new(remote_dir.path().to_path_buf());
+    let machine_a = IsolatedMachine::new();
+    let machine_b = IsolatedMachine::new();
+
+    let store_a = machine_a.open_store();
+    let dev_a = store_a.local_device_id().unwrap();
+    let now_ms = Timestamp::now().as_millisecond();
+    let t_changed = now_ms - 10 * 60_000;
+    let t_observed = now_ms - 30_000;
+    let reset_ms = now_ms + 3 * 3_600_000;
+
+    store_a
+        .upsert_quota_snapshot(&QuotaSnapshot {
+            account_id: "alice@ex.com".to_string(),
+            device_id: dev_a.clone(),
+            device_name: "laptop-a".to_string(),
+            plan_tier: Some("Pro".to_string()),
+            observed_at_ms: t_changed,
+            changed_at_ms: None,
+            quota: sample_quota(0.80, reset_ms),
+        })
+        .unwrap();
+    store_a
+        .upsert_quota_snapshot(&QuotaSnapshot {
+            account_id: "alice@ex.com".to_string(),
+            device_id: dev_a.clone(),
+            device_name: "laptop-a".to_string(),
+            plan_tier: Some("Pro".to_string()),
+            observed_at_ms: t_observed,
+            changed_at_ms: None,
+            quota: sample_quota(0.80, reset_ms),
+        })
+        .unwrap();
+
+    let cfg_a = machine_a.sync_config(remote_dir.path(), "laptop-a", "agy-pulse-sync");
+    let cfg_b = machine_b.sync_config(remote_dir.path(), "desktop-b", "agy-pulse-sync");
+    push(&store_a, &remote, &cfg_a, false).unwrap();
+
+    // Also place a legacy manifest JSON without `changed_at_ms` to verify wire backward compatibility.
+    let legacy_manifest_json = serde_json::json!({
+        "format_version": 1,
+        "account_id": "legacy@ex.com",
+        "device_id": "dev_legacy_v1",
+        "device_name": "legacy-box",
+        "plan_tier": "Pro",
+        "updated_at_ms": t_observed,
+        "quota_snapshot": {
+            "observed_at_ms": t_observed,
+            "quota": sample_quota(0.66, reset_ms)
+        },
+        "chunks": {}
+    });
+    remote
+        .put(
+            "agy-pulse-sync/accounts/legacy@ex.com/devices/dev_legacy_v1/manifest.json",
+            &serde_json::to_vec(&legacy_manifest_json).unwrap(),
+            "application/json",
+        )
+        .unwrap();
+
+    let store_b = machine_b.open_store();
+    pull(&store_b, &remote, &cfg_b, false).unwrap();
+
+    let quotas_b = store_b.query_latest_account_quotas().unwrap();
+    let alice_q = quotas_b
+        .iter()
+        .find(|q| q.account_id == "alice@ex.com")
+        .expect("alice quota pulled");
+    assert_eq!(alice_q.observed_at_ms, t_observed);
+    assert_eq!(alice_q.changed_at_ms, Some(t_changed));
+
+    let legacy_q = quotas_b
+        .iter()
+        .find(|q| q.account_id == "legacy@ex.com")
+        .expect("legacy quota pulled");
+    assert_eq!(legacy_q.observed_at_ms, t_observed);
+    assert_eq!(legacy_q.changed_at_ms, Some(t_observed));
 }

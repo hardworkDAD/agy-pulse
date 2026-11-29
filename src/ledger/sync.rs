@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::domain::{
     LedgerSyncMeta, LocalMonthlyExport, ProviderQuotaSummary, QuotaSnapshot, SyncConvRecord,
     SyncDeviceRecord, SyncStepRecord, TokenUsage, UNASSIGNED_ACCOUNT_ID, calculate_token_cost,
-    normalize_account_id,
+    normalize_account_id, quota_summaries_semantically_equal,
 };
 use crate::ingest::{ConversationDbRecord, HostReader};
 use crate::platform;
@@ -1703,11 +1703,11 @@ pub(super) fn set_last_observed_email(
     .map_err(LedgerError::from)
 }
 
-pub(super) fn upsert_quota_snapshot(
+pub(super) fn upsert_quota_snapshot_returning_changed_at(
     conn: &Connection,
     snapshot: &QuotaSnapshot,
     retry_policy: BusyRetryPolicy,
-) -> Result<(), LedgerError> {
+) -> Result<i64, LedgerError> {
     let account_id = normalize_account_id(&snapshot.account_id)
         .unwrap_or_else(|| UNASSIGNED_ACCOUNT_ID.to_string());
     let local_device_id = if snapshot.device_id.trim().is_empty() {
@@ -1728,13 +1728,47 @@ pub(super) fn upsert_quota_snapshot(
     let quota_json = serde_json::to_string(&snapshot.quota)?;
 
     run_with_busy_retry_policy(retry_policy, || {
+        let tx = ImmediateTxGuard::begin(conn)?;
+        let existing: Option<(i64, Option<i64>, String)> = conn
+            .query_row(
+                "SELECT observed_at_ms, changed_at_ms, quota_json
+                 FROM quota_snapshots
+                 WHERE account_id = ?1 AND device_id = ?2",
+                params![&account_id, device_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        if let Some((existing_observed, existing_changed, _)) = existing.as_ref()
+            && snapshot.observed_at_ms < *existing_observed
+        {
+            tx.commit()?;
+            return Ok(existing_changed
+                .unwrap_or(*existing_observed)
+                .min(*existing_observed));
+        }
+
+        let resolved_changed_at_ms = if let Some(explicit) = snapshot.changed_at_ms {
+            explicit.min(snapshot.observed_at_ms)
+        } else if let Some((existing_observed, existing_changed, existing_json)) = existing.as_ref()
+            && let Ok(existing_quota) = serde_json::from_str::<ProviderQuotaSummary>(existing_json)
+            && quota_summaries_semantically_equal(&existing_quota, &snapshot.quota)
+        {
+            existing_changed
+                .unwrap_or(*existing_observed)
+                .min(snapshot.observed_at_ms)
+        } else {
+            snapshot.observed_at_ms
+        };
+
         conn.execute(
-            "INSERT INTO quota_snapshots (account_id, device_id, device_name, plan_tier, observed_at_ms, quota_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO quota_snapshots (account_id, device_id, device_name, plan_tier, observed_at_ms, changed_at_ms, quota_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(account_id, device_id) DO UPDATE SET
                device_name = excluded.device_name,
                plan_tier = COALESCE(excluded.plan_tier, quota_snapshots.plan_tier),
                observed_at_ms = excluded.observed_at_ms,
+               changed_at_ms = excluded.changed_at_ms,
                quota_json = excluded.quota_json
              WHERE excluded.observed_at_ms >= quota_snapshots.observed_at_ms",
             params![
@@ -1743,21 +1777,89 @@ pub(super) fn upsert_quota_snapshot(
                 device_name,
                 plan_tier,
                 snapshot.observed_at_ms,
+                resolved_changed_at_ms,
                 &quota_json,
             ],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(resolved_changed_at_ms)
     })
     .map_err(LedgerError::from)
+}
+
+pub(super) fn upsert_quota_snapshot(
+    conn: &Connection,
+    snapshot: &QuotaSnapshot,
+    retry_policy: BusyRetryPolicy,
+) -> Result<(), LedgerError> {
+    upsert_quota_snapshot_returning_changed_at(conn, snapshot, retry_policy)?;
+    Ok(())
+}
+
+pub(super) fn query_local_spend_since(
+    conn: &Connection,
+    account_id: &str,
+    since_ms: i64,
+) -> Result<(f64, u64, u64), LedgerError> {
+    let local_device_id = read_local_device_id(conn)?;
+    let target_account =
+        normalize_account_id(account_id).unwrap_or_else(|| UNASSIGNED_ACCOUNT_ID.to_string());
+    let (raw_cost, raw_tokens, raw_steps): (f64, i64, i64) = conn.query_row(
+        "SELECT COALESCE(SUM(cost_usd), 0.0),
+                COALESCE(SUM(input_tokens + cache_read_tokens + cache_write_tokens + output_tokens), 0),
+                COUNT(*)
+         FROM telemetry_steps
+         WHERE account_id = ?1 AND device_id = ?2 AND ts_ms > ?3",
+        params![&target_account, &local_device_id, since_ms],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let cost = if raw_cost.is_finite() && raw_cost > 0.0 {
+        raw_cost
+    } else {
+        0.0
+    };
+    Ok((
+        cost,
+        u64::try_from(raw_tokens).unwrap_or(0),
+        u64::try_from(raw_steps).unwrap_or(0),
+    ))
+}
+
+pub(super) fn query_account_spend_since(
+    conn: &Connection,
+    account_id: &str,
+    since_ms: i64,
+) -> Result<(f64, u64, u64), LedgerError> {
+    let target_account =
+        normalize_account_id(account_id).unwrap_or_else(|| UNASSIGNED_ACCOUNT_ID.to_string());
+    let (raw_cost, raw_tokens, raw_steps): (f64, i64, i64) = conn.query_row(
+        "SELECT COALESCE(SUM(cost_usd), 0.0),
+                COALESCE(SUM(input_tokens + cache_read_tokens + cache_write_tokens + output_tokens), 0),
+                COUNT(*)
+         FROM telemetry_steps
+         WHERE account_id = ?1 AND ts_ms > ?2",
+        params![&target_account, since_ms],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let cost = if raw_cost.is_finite() && raw_cost > 0.0 {
+        raw_cost
+    } else {
+        0.0
+    };
+    Ok((
+        cost,
+        u64::try_from(raw_tokens).unwrap_or(0),
+        u64::try_from(raw_steps).unwrap_or(0),
+    ))
 }
 
 pub(super) fn query_latest_account_quotas(
     conn: &Connection,
 ) -> Result<Vec<QuotaSnapshot>, LedgerError> {
     let mut stmt = conn.prepare(
-        "SELECT account_id, device_id, device_name, plan_tier, observed_at_ms, quota_json
+        "SELECT account_id, device_id, device_name, plan_tier, observed_at_ms, changed_at_ms, quota_json
          FROM quota_snapshots
-         ORDER BY account_id ASC, observed_at_ms DESC, device_id ASC",
+         ORDER BY account_id ASC, COALESCE(changed_at_ms, observed_at_ms) DESC, observed_at_ms DESC, device_id ASC",
     )?;
     let mut rows = stmt.query([])?;
     let mut best_by_account: HashMap<String, QuotaSnapshot> = HashMap::new();
@@ -1768,28 +1870,37 @@ pub(super) fn query_latest_account_quotas(
         let device_name: String = row.get(2)?;
         let plan_tier: Option<String> = row.get(3)?;
         let observed_at_ms: i64 = row.get(4)?;
-        let quota_json: String = row.get(5)?;
+        let raw_changed_at_ms: Option<i64> = row.get(5)?;
+        let quota_json: String = row.get(6)?;
 
         let Ok(quota) = serde_json::from_str::<ProviderQuotaSummary>(&quota_json) else {
             continue;
         };
         let account_id =
             normalize_account_id(&raw_account).unwrap_or_else(|| UNASSIGNED_ACCOUNT_ID.to_string());
+        let effective_changed = raw_changed_at_ms
+            .unwrap_or(observed_at_ms)
+            .min(observed_at_ms);
         let candidate = QuotaSnapshot {
             account_id: account_id.clone(),
             device_id,
             device_name,
             plan_tier,
             observed_at_ms,
+            changed_at_ms: Some(effective_changed),
             quota,
         };
 
         let replace = match best_by_account.get(&account_id) {
             None => true,
             Some(best) => {
-                candidate.observed_at_ms > best.observed_at_ms
-                    || (candidate.observed_at_ms == best.observed_at_ms
-                        && candidate.device_id < best.device_id)
+                let cand_changed = candidate.effective_changed_at_ms();
+                let best_changed = best.effective_changed_at_ms();
+                cand_changed > best_changed
+                    || (cand_changed == best_changed
+                        && (candidate.observed_at_ms > best.observed_at_ms
+                            || (candidate.observed_at_ms == best.observed_at_ms
+                                && candidate.device_id < best.device_id)))
             }
         };
         if replace {
@@ -2052,28 +2163,55 @@ pub(super) fn read_local_account_quota_snapshot(
     let target_account =
         normalize_account_id(account_id).unwrap_or_else(|| UNASSIGNED_ACCOUNT_ID.to_string());
 
-    let row: Option<(String, Option<String>, i64, String)> = conn
+    struct LocalQuotaRow {
+        device_name: String,
+        plan_tier: Option<String>,
+        observed_at_ms: i64,
+        changed_at_ms: Option<i64>,
+        quota_json: String,
+    }
+
+    let row = conn
         .query_row(
-            "SELECT device_name, plan_tier, observed_at_ms, quota_json
+            "SELECT device_name, plan_tier, observed_at_ms, changed_at_ms, quota_json
              FROM quota_snapshots
              WHERE account_id = ?1 AND device_id = ?2",
             params![&target_account, &local_device_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                Ok(LocalQuotaRow {
+                    device_name: r.get(0)?,
+                    plan_tier: r.get(1)?,
+                    observed_at_ms: r.get(2)?,
+                    changed_at_ms: r.get(3)?,
+                    quota_json: r.get(4)?,
+                })
+            },
         )
         .optional()?;
 
-    let Some((device_name, plan_tier, observed_at_ms, quota_json)) = row else {
+    let Some(LocalQuotaRow {
+        device_name,
+        plan_tier,
+        observed_at_ms,
+        changed_at_ms: raw_changed_at_ms,
+        quota_json,
+    }) = row
+    else {
         return Ok(None);
     };
     let Ok(quota) = serde_json::from_str::<ProviderQuotaSummary>(&quota_json) else {
         return Ok(None);
     };
+    let effective_changed = raw_changed_at_ms
+        .unwrap_or(observed_at_ms)
+        .min(observed_at_ms);
     Ok(Some(QuotaSnapshot {
         account_id: target_account,
         device_id: local_device_id,
         device_name,
         plan_tier,
         observed_at_ms,
+        changed_at_ms: Some(effective_changed),
         quota,
     }))
 }

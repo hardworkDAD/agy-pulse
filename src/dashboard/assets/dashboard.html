@@ -955,6 +955,39 @@
       color: var(--dim-fg);
     }
 
+    .quota-pending-tag {
+      font-size: 10.5px;
+      font-weight: 500;
+      color: var(--dim-fg);
+    }
+
+    .quota-fill.pending { background: var(--dim-fg); opacity: 0.5; }
+
+    .quota-pending .quota-row-label,
+    .quota-pending .quota-pct {
+      color: var(--dim-fg);
+    }
+
+    .quota-stale-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+      padding: 6px 10px;
+      border-radius: 9px;
+      border: 1px dashed var(--border);
+      background: color-mix(in srgb, var(--warn) 7%, transparent);
+      font-size: 11px;
+      color: var(--muted-fg);
+      line-height: 1.35;
+    }
+
+    .quota-stale-banner b {
+      color: var(--warn);
+      font-weight: 600;
+    }
+
     .quota-empty-box {
       flex: 1;
       min-height: 64px;
@@ -3328,7 +3361,13 @@
         accountsQuotasTitle: 'Accounts & Quotas',
         accountsQuotasSub: 'Cross-device quota snapshots & spend distribution per account',
         quotaFrom: 'From',
+        quotaReported: 'Reported',
+        quotaChanged: 'Changed',
         expired: 'Expired',
+        pendingRefresh: 'Pending refresh',
+        quotaPendingTip: 'Reset window passed; waiting for host refresh',
+        quotaStaleSpendSuffix: 'since last quota change · pending host refresh',
+        quotaStepsWord: 'steps',
         justNow: 'just now',
         minsAgo: 'min ago',
         hoursAgo: 'h ago',
@@ -3612,7 +3651,13 @@
         accountsQuotasTitle: '账号与配额总览',
         accountsQuotasSub: '各账号跨设备最新配额快照与设备花费分布',
         quotaFrom: '来自',
+        quotaReported: '上报',
+        quotaChanged: '变更',
         expired: '已过期',
+        pendingRefresh: '待宿主刷新',
+        quotaPendingTip: '已过重置窗口，等待宿主刷新',
+        quotaStaleSpendSuffix: '自上次配额变更后 · 待宿主刷新',
+        quotaStepsWord: '步',
         justNow: '刚刚',
         minsAgo: '分钟前',
         hoursAgo: '小时前',
@@ -4490,11 +4535,20 @@
         var costText = stats
           ? ('<span class="account-card-meta mono">' + escHtml(fmtUsd(stats.costUsd)) + ' (' + (Number(stats.share) || 0).toFixed(1) + '%) · ' + devCount + ' ' + escHtml(devWord) + '</span>')
           : '';
-        var freshnessHtml = (aq && aq.observedAtMs)
-          ? ('<span class="account-card-meta account-freshness">' +
-              escHtml(t('quotaFrom')) + ' <b>' + escHtml(aq.reporterDeviceName || aq.reporterDeviceId) + '</b> · ' +
-              escHtml(fmtRelativeAge(aq.observedAtMs)) + '</span>')
-          : '';
+        var freshnessHtml = '';
+        if (aq && aq.observedAtMs) {
+          var reportedAge = fmtRelativeAge(aq.observedAtMs);
+          var changedMs = (aq.changedAtMs && isFinite(Number(aq.changedAtMs)))
+            ? Number(aq.changedAtMs)
+            : Number(aq.observedAtMs);
+          var hasChangeLag = (Number(aq.observedAtMs) - changedMs) >= 60000;
+          var timingText = hasChangeLag
+            ? (t('quotaReported') + ' ' + reportedAge + ' · ' + t('quotaChanged') + ' ' + fmtRelativeAge(changedMs))
+            : reportedAge;
+          freshnessHtml = '<span class="account-card-meta account-freshness">' +
+            escHtml(t('quotaFrom')) + ' <b>' + escHtml(aq.reporterDeviceName || aq.reporterDeviceId) + '</b> · ' +
+            escHtml(timingText) + '</span>';
+        }
 
         var providers = (aq && aq.quota) ? collectAccountQuotaProviders(aq.quota) : [];
         var quotaBody = '';
@@ -4509,19 +4563,25 @@
               var resetMs = item.win.reset_time_ms;
               var hasReset = resetMs !== null && resetMs !== undefined && isFinite(Number(resetMs));
               var isExpired = hasReset && Number(resetMs) <= (nowMs + 500);
+              var isRecentlyExpired = isExpired && (nowMs - Number(resetMs)) <= 1200000;
               var pct = fmtQuotaPct(item.win.remaining_fraction);
               if (!isExpired && (minActivePct === null || pct < minActivePct)) {
                 minActivePct = pct;
               }
-              var sevCls = isExpired ? 'expired' : (pct < 20 ? 'low' : (pct < 50 ? 'mid' : ''));
-              var barWidth = isExpired ? 0 : pct;
-              var rightHtml = isExpired
-                ? '<span class="quota-expired-tag">' + escHtml(t('expired')) + '</span>'
-                : ('<span class="quota-pct mono ' + sevCls + '">' + pct + '%</span>' +
-                    (hasReset ? '<span class="quota-reset mono">' + escHtml(fmtResetCountdown(resetMs)) + '</span>' : ''));
-              var rowTitle = isExpired ? (prov.name + ' ' + item.label + ': ' + t('expired') + ' (' + pct + '%)') : '';
+              var sevCls = isRecentlyExpired ? 'pending' : (isExpired ? 'expired' : (pct < 20 ? 'low' : (pct < 50 ? 'mid' : '')));
+              var barWidth = isRecentlyExpired ? pct : (isExpired ? 0 : pct);
+              var rightHtml = isRecentlyExpired
+                ? ('<span class="quota-pct mono">' + pct + '%</span><span class="quota-pending-tag mono">~now</span>')
+                : (isExpired
+                  ? '<span class="quota-expired-tag">' + escHtml(t('pendingRefresh')) + '</span>'
+                  : ('<span class="quota-pct mono ' + sevCls + '">' + pct + '%</span>' +
+                      (hasReset ? '<span class="quota-reset mono">' + escHtml(fmtResetCountdown(resetMs)) + '</span>' : '')));
+              var rowCls = isRecentlyExpired ? ' quota-pending' : (isExpired ? ' quota-expired' : '');
+              var rowTitle = isRecentlyExpired
+                ? (prov.name + ' ' + item.label + ': ' + pct + '% · ' + t('quotaPendingTip'))
+                : (isExpired ? (prov.name + ' ' + item.label + ': ' + t('pendingRefresh') + ' (' + pct + '%)') : '');
               rowsHtml.push(
-                '<div class="quota-row' + (isExpired ? ' quota-expired' : '') + '"' + (rowTitle ? ' title="' + escHtml(rowTitle) + '"' : '') + '>' +
+                '<div class="quota-row' + rowCls + '"' + (rowTitle ? ' title="' + escHtml(rowTitle) + '"' : '') + '>' +
                   '<div class="quota-row-top">' +
                     '<span class="quota-row-label">' + escHtml(item.label) + '</span>' +
                     '<span class="quota-row-val">' + rightHtml + '</span>' +
@@ -4545,7 +4605,29 @@
               '</div>'
             );
           }
-          quotaBody = '<div class="quota-providers-grid">' + provBoxes.join('') + '</div>';
+          var staleBannerHtml = '';
+          if (aq) {
+            var staleSpend = Number(aq.spendSinceChangeUsd) || 0;
+            var staleTokens = Number(aq.tokensSinceChange) || 0;
+            var staleSteps = Number(aq.stepsSinceChange) || 0;
+            var changedMsForBanner = (aq.changedAtMs && isFinite(Number(aq.changedAtMs)))
+              ? Number(aq.changedAtMs)
+              : Number(aq.observedAtMs || 0);
+            var unchangedAgeMs = Number(aq.observedAtMs || 0) - changedMsForBanner;
+            var showStaleBanner = staleSteps > 0 && (
+              staleSpend >= 0.05 || (staleSpend >= 0.01 && unchangedAgeMs >= 60000)
+            );
+            if (showStaleBanner) {
+              var tokDetail = staleTokens > 0 ? (' · ' + fmtNum(staleTokens) + ' tok') : '';
+              staleBannerHtml =
+                '<div class="quota-stale-banner">' +
+                  '<span class="mono"><b>+' + escHtml(fmtUsd(staleSpend)) + '</b> (' +
+                    escHtml(fmtInt(staleSteps)) + ' ' + escHtml(t('quotaStepsWord')) + escHtml(tokDetail) + ')</span>' +
+                  '<span>' + escHtml(t('quotaStaleSpendSuffix')) + '</span>' +
+                '</div>';
+            }
+          }
+          quotaBody = '<div class="quota-providers-grid">' + provBoxes.join('') + '</div>' + staleBannerHtml;
         } else {
           quotaBody = '<div class="quota-empty-box">' + escHtml(t('noQuotaSnapshot')) + '</div>';
         }

@@ -1,11 +1,13 @@
 use crate::domain::{
-    ProviderQuota, ProviderQuotaSummary, PulseConfig, QuotaStyle, QuotaWindow, TerminalCaps,
-    format_quota_percent, format_reset_countdown, has_valid_provider_quota, is_openai_provider_key,
-    is_quota_window_expired, is_quota_window_recently_expired, pick_critical_window,
+    ProviderQuota, ProviderQuotaSummary, PulseConfig, QuotaFreshness, QuotaStyle, QuotaWindow,
+    TerminalCaps, format_quota_percent, format_reset_countdown, format_unchanged_age, format_usd,
+    has_displayable_provider_quota, is_openai_provider_key, is_quota_window_expired,
+    is_quota_window_recently_expired, pick_critical_window, pick_recently_expired_window,
+    should_show_quota_stale_hint,
 };
 
 use super::context_bar::{Glyphs, ProgressBarStyle, create_progress_bar};
-use super::i18n::{RESET, ThemePalette};
+use super::i18n::{LanguageText, RESET, ThemePalette};
 use super::width::{
     ansi_display_width, display_width, sanitize_terminal_text, truncate_and_pad,
     truncate_ansi_to_display_width,
@@ -138,11 +140,67 @@ fn render_window_item(
     }
 }
 
+fn format_table_stale_hint(
+    freshness: &QuotaFreshness,
+    observed_at_ms: i64,
+    unicode: bool,
+    text: &LanguageText,
+    palette: &ThemePalette,
+) -> Option<String> {
+    if !should_show_quota_stale_hint(freshness, observed_at_ms) {
+        return None;
+    }
+    let age = format_unchanged_age(observed_at_ms.saturating_sub(freshness.changed_at_ms));
+    let spend = format_usd(freshness.spend_since_change_usd);
+    let sep = if unicode { " · " } else { " | " };
+    let msg = if text.is_zh {
+        let (lp, rp) = if unicode { ("（", "）") } else { ("(", ")") };
+        match age {
+            Some(a) => format!("配额 {a} 未变{sep}期间已消费 +{spend}{lp}待宿主刷新{rp}"),
+            None => format!("配额未变{sep}期间已消费 +{spend}{lp}待宿主刷新{rp}"),
+        }
+    } else {
+        match age {
+            Some(a) => format!("Quota unchanged {a}{sep}+{spend} since (pending refresh)"),
+            None => format!("Quota unchanged{sep}+{spend} since (pending refresh)"),
+        }
+    };
+    Some(format!("  {}{msg}{RESET}", palette.secondary))
+}
+
+fn format_compact_stale_suffix(
+    freshness: &QuotaFreshness,
+    observed_at_ms: i64,
+    text: &LanguageText,
+    palette: &ThemePalette,
+) -> Option<String> {
+    if !should_show_quota_stale_hint(freshness, observed_at_ms) {
+        return None;
+    }
+    let age = format_unchanged_age(observed_at_ms.saturating_sub(freshness.changed_at_ms));
+    let spend = format_usd(freshness.spend_since_change_usd);
+    let inner = if text.is_zh {
+        match age {
+            Some(a) => format!("{a}未变 +{spend}"),
+            None => format!("未变 +{spend}"),
+        }
+    } else {
+        match age {
+            Some(a) => format!("unchanged {a}, +{spend}"),
+            None => format!("unchanged, +{spend}"),
+        }
+    };
+    Some(format!("  {}({inner}){RESET}", palette.secondary))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_provider_quota_table(
     summary: &ProviderQuotaSummary,
+    freshness: Option<&QuotaFreshness>,
     observed_at_ms: i64,
     config: &PulseConfig,
     term: &TerminalCaps,
+    text: &LanguageText,
     palette: &ThemePalette,
     glyph: &Glyphs,
 ) -> String {
@@ -266,6 +324,12 @@ fn render_provider_quota_table(
     }
 
     let plain_row_width = ansi_display_width(&rows[0]).saturating_sub(2);
+    if let Some(f) = freshness
+        && let Some(hint_line) =
+            format_table_stale_hint(f, observed_at_ms, term.unicode, text, palette)
+    {
+        rows.push(hint_line);
+    }
     let base_divider_width = plain_row_width.max(67);
     let (final_rows, divider_indent, divider_width) = match explicit_cols {
         Some(cols) if cols < 2 + base_divider_width => {
@@ -297,11 +361,14 @@ fn render_provider_quota_table(
     format!("{divider_line}\n{}", final_rows.join("\n"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_compact_quota_line(
     summary: &ProviderQuotaSummary,
+    freshness: Option<&QuotaFreshness>,
     observed_at_ms: i64,
     config: &PulseConfig,
     term: &TerminalCaps,
+    text: &LanguageText,
     palette: &ThemePalette,
     glyph: &Glyphs,
     divider: &str,
@@ -331,15 +398,17 @@ fn render_compact_quota_line(
 
     let mut segments: Vec<String> = Vec::new();
     for (label, pq) in providers {
-        let Some(critical) = pick_critical_window(pq, observed_at_ms) else {
-            continue;
-        };
-        let pct = format_quota_percent(critical.window.remaining_fraction);
-        let pct_color = quota_pct_color(pct, warn_thresh, crit_thresh, palette);
-        segments.push(format!(
-            "{}{label}:{RESET} {pct_color}{pct}%{RESET}",
-            palette.secondary
-        ));
+        if let Some(critical) = pick_critical_window(pq, observed_at_ms) {
+            let pct = format_quota_percent(critical.window.remaining_fraction);
+            let pct_color = quota_pct_color(pct, warn_thresh, crit_thresh, palette);
+            segments.push(format!(
+                "{}{label}:{RESET} {pct_color}{pct}%{RESET}",
+                palette.secondary
+            ));
+        } else if let Some(pending) = pick_recently_expired_window(pq, observed_at_ms) {
+            let pct = format_quota_percent(pending.window.remaining_fraction);
+            segments.push(format!("{}{label}: {pct}% ~now{RESET}", palette.secondary));
+        }
     }
 
     if segments.is_empty() {
@@ -347,6 +416,11 @@ fn render_compact_quota_line(
     }
 
     let mut line = segments.join(divider);
+    if let Some(f) = freshness
+        && let Some(suffix) = format_compact_stale_suffix(f, observed_at_ms, text, palette)
+    {
+        line.push_str(&suffix);
+    }
     if let Some(cols) = term.columns.filter(|&c| c > 0).map(|c| c as usize)
         && ansi_display_width(&line) > cols
     {
@@ -360,6 +434,7 @@ pub(super) fn render_quota_section(
     snapshot: &crate::domain::PulseSnapshot,
     config: &PulseConfig,
     term: &TerminalCaps,
+    text: &LanguageText,
     palette: &ThemePalette,
     glyph: &Glyphs,
     divider: &str,
@@ -368,7 +443,7 @@ pub(super) fn render_quota_section(
         return None;
     }
     let summary = snapshot.quota.as_ref()?;
-    if !has_valid_provider_quota(summary, snapshot.observed_at_ms) {
+    if !has_displayable_provider_quota(summary, snapshot.observed_at_ms) {
         return None;
     }
 
@@ -376,18 +451,22 @@ pub(super) fn render_quota_section(
         QuotaStyle::None => None,
         QuotaStyle::Compact => render_compact_quota_line(
             summary,
+            snapshot.quota_freshness.as_ref(),
             snapshot.observed_at_ms,
             config,
             term,
+            text,
             palette,
             glyph,
             divider,
         ),
         QuotaStyle::Table => Some(render_provider_quota_table(
             summary,
+            snapshot.quota_freshness.as_ref(),
             snapshot.observed_at_ms,
             config,
             term,
+            text,
             palette,
             glyph,
         )),

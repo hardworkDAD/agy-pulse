@@ -757,6 +757,7 @@ pub(crate) fn build_sample_pulse_snapshot(observed_at_ms: i64) -> PulseSnapshot 
             },
             extras: Vec::<NamedProviderQuota>::new(),
         }),
+        quota_freshness: None,
     }
 }
 

@@ -134,8 +134,28 @@ impl LedgerStore {
         sync::upsert_quota_snapshot(&self.conn, snapshot, self.retry_policy)
     }
 
-    /// Return the latest `QuotaSnapshot` per `account_id` (`observed_at_ms` max, tie-broken by `device_id ASC`),
-    /// sorted by `account_id ASC`. Corrupted `quota_json` rows are gracefully skipped.
+    /// Persist a device quota observation snapshot into `quota_snapshots`, returning
+    /// the resolved `changed_at_ms` timestamp (preserved when quota values are semantically unchanged).
+    pub fn upsert_quota_snapshot_returning_changed_at(
+        &self,
+        snapshot: &QuotaSnapshot,
+    ) -> Result<i64, LedgerError> {
+        sync::upsert_quota_snapshot_returning_changed_at(&self.conn, snapshot, self.retry_policy)
+    }
+
+    /// Return `(cost_usd, total_tokens, steps)` recorded on this local device for `account_id`
+    /// with `ts_ms > since_ms` via the indexed `(account_id, device_id, ts_ms)` range scan.
+    pub fn query_local_spend_since(
+        &self,
+        account_id: &str,
+        since_ms: i64,
+    ) -> Result<(f64, u64, u64), LedgerError> {
+        sync::query_local_spend_since(&self.conn, account_id, since_ms)
+    }
+
+    /// Return the latest `QuotaSnapshot` per `account_id` (most recent value change, then
+    /// `observed_at_ms` max, tie-broken by `device_id ASC`), sorted by `account_id ASC`.
+    /// Corrupted `quota_json` rows are gracefully skipped.
     pub fn query_latest_account_quotas(&self) -> Result<Vec<QuotaSnapshot>, LedgerError> {
         sync::query_latest_account_quotas(&self.conn)
     }

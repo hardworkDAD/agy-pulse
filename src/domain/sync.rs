@@ -51,8 +51,20 @@ pub struct QuotaSnapshot {
     #[serde(default)]
     pub plan_tier: Option<String>,
     pub observed_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_at_ms: Option<i64>,
     #[serde(default)]
     pub quota: ProviderQuotaSummary,
+}
+
+impl QuotaSnapshot {
+    /// Timestamp when the underlying quota values last changed, falling back to
+    /// `observed_at_ms` for legacy snapshots and clamped not to exceed `observed_at_ms`.
+    pub fn effective_changed_at_ms(&self) -> i64 {
+        self.changed_at_ms
+            .unwrap_or(self.observed_at_ms)
+            .min(self.observed_at_ms)
+    }
 }
 
 /// Pure-value conversation metadata projection exchanged between `ledger` and `sync`.

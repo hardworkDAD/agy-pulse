@@ -103,6 +103,59 @@ pub fn format_reset_countdown(reset_time_ms: Option<i64>, observed_at_ms: i64) -
 /// instead of blanking out to `--` while waiting for the host CLI to refresh.
 pub const RECENTLY_EXPIRED_QUOTA_GRACE_MS: i64 = 20 * 60 * 1000;
 
+/// Minimum unchanged quota age (1 minute) before showing a local incremental spend
+/// hint for small spend deltas (`>= QUOTA_STALE_HINT_MIN_SPEND_USD`).
+pub const QUOTA_STALE_HINT_MIN_AGE_MS: i64 = 60 * 1000;
+
+/// Minimum local spend since the last quota value change required alongside
+/// `QUOTA_STALE_HINT_MIN_AGE_MS` to display a pending-refresh hint.
+pub const QUOTA_STALE_HINT_MIN_SPEND_USD: f64 = 0.01;
+
+/// Immediate local spend threshold that surfaces a pending-refresh hint even
+/// within the first minute after the previous quota value change.
+pub const QUOTA_STALE_HINT_IMMEDIATE_SPEND_USD: f64 = 0.05;
+
+/// Tolerance (in milliseconds) when comparing `reset_time_ms` for semantic quota
+/// equality so +/-1s rounding jitter from `reset_in_seconds` does not look like a
+/// genuine quota reset.
+const QUOTA_RESET_EQUALITY_TOLERANCE_MS: i64 = 2_000;
+
+/// Local freshness metadata pairing the timestamp when host-reported quota values
+/// actually last changed with incremental local spend recorded since that timestamp.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuotaFreshness {
+    pub changed_at_ms: i64,
+    pub spend_since_change_usd: f64,
+    pub tokens_since_change: u64,
+    pub steps_since_change: u64,
+}
+
+/// Returns `true` when host-reported quota values have not changed since
+/// `freshness.changed_at_ms` while meaningful local spend has accumulated afterward.
+pub fn should_show_quota_stale_hint(freshness: &QuotaFreshness, observed_at_ms: i64) -> bool {
+    if freshness.changed_at_ms <= 0 || observed_at_ms <= freshness.changed_at_ms {
+        return false;
+    }
+    let spend = freshness.spend_since_change_usd;
+    if !spend.is_finite() || spend < QUOTA_STALE_HINT_MIN_SPEND_USD {
+        return false;
+    }
+    if spend >= QUOTA_STALE_HINT_IMMEDIATE_SPEND_USD {
+        return true;
+    }
+    observed_at_ms.saturating_sub(freshness.changed_at_ms) >= QUOTA_STALE_HINT_MIN_AGE_MS
+}
+
+/// Format an unchanged quota duration (`>= 60s`) into compact form (`3m`, `1h12m`, `2d3h`).
+/// Returns `None` for durations shorter than 1 minute.
+pub fn format_unchanged_age(age_ms: i64) -> Option<String> {
+    if age_ms < QUOTA_STALE_HINT_MIN_AGE_MS {
+        return None;
+    }
+    Some(format_reset_duration(age_ms / 1000))
+}
+
 /// Returns `true` when a window has a `reset_time_ms` at or before `observed_at_ms`.
 pub fn is_quota_window_expired(window: &QuotaWindow, observed_at_ms: i64) -> bool {
     window
@@ -171,6 +224,57 @@ pub fn pick_critical_window(
     }
 }
 
+/// Pick the binding (lower remaining fraction) recently-expired window (within
+/// `RECENTLY_EXPIRED_QUOTA_GRACE_MS`) for a provider. Ties break in favor of the 5-hour window.
+pub fn pick_recently_expired_window(
+    provider: &ProviderQuota,
+    observed_at_ms: i64,
+) -> Option<CriticalWindow> {
+    let five = provider
+        .five_hour
+        .as_ref()
+        .filter(|w| is_quota_window_recently_expired(w, observed_at_ms))
+        .cloned();
+    let week = provider
+        .weekly
+        .as_ref()
+        .filter(|w| is_quota_window_recently_expired(w, observed_at_ms))
+        .cloned();
+    match (five, week) {
+        (Some(f), Some(w)) => {
+            if f.remaining_fraction <= w.remaining_fraction {
+                Some(CriticalWindow {
+                    kind: QuotaWindowKind::FiveHour,
+                    window: f,
+                })
+            } else {
+                Some(CriticalWindow {
+                    kind: QuotaWindowKind::Weekly,
+                    window: w,
+                })
+            }
+        }
+        (Some(f), None) => Some(CriticalWindow {
+            kind: QuotaWindowKind::FiveHour,
+            window: f,
+        }),
+        (None, Some(w)) => Some(CriticalWindow {
+            kind: QuotaWindowKind::Weekly,
+            window: w,
+        }),
+        (None, None) => None,
+    }
+}
+
+fn provider_has_displayable_window(provider: &ProviderQuota, observed_at_ms: i64) -> bool {
+    let is_displayable = |w: &QuotaWindow| {
+        !is_quota_window_expired(w, observed_at_ms)
+            || is_quota_window_recently_expired(w, observed_at_ms)
+    };
+    provider.five_hour.as_ref().is_some_and(is_displayable)
+        || provider.weekly.as_ref().is_some_and(is_displayable)
+}
+
 /// Returns `true` if a raw provider key belongs to the filtered OpenAI/Codex/GPT family.
 pub fn is_openai_provider_key(key: &str) -> bool {
     let lower = key.trim().to_ascii_lowercase();
@@ -189,6 +293,80 @@ pub fn has_valid_provider_quota(summary: &ProviderQuotaSummary, observed_at_ms: 
             !is_openai_provider_key(&e.key)
                 && pick_critical_window(&e.quota, observed_at_ms).is_some()
         })
+}
+
+/// Returns `true` if at least one non-OpenAI provider holds either an active
+/// non-expired window or a recently-expired window within `RECENTLY_EXPIRED_QUOTA_GRACE_MS`.
+pub fn has_displayable_provider_quota(summary: &ProviderQuotaSummary, observed_at_ms: i64) -> bool {
+    provider_has_displayable_window(&summary.google, observed_at_ms)
+        || provider_has_displayable_window(&summary.claude, observed_at_ms)
+        || provider_has_displayable_window(&summary.argon, observed_at_ms)
+        || summary.extras.iter().any(|e| {
+            !is_openai_provider_key(&e.key)
+                && provider_has_displayable_window(&e.quota, observed_at_ms)
+        })
+}
+
+fn quota_windows_semantically_equal(a: Option<&QuotaWindow>, b: Option<&QuotaWindow>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(wa), Some(wb)) => {
+            if !wa.remaining_fraction.is_finite() || !wb.remaining_fraction.is_finite() {
+                return false;
+            }
+            if (wa.remaining_fraction - wb.remaining_fraction).abs() >= 1e-6 {
+                return false;
+            }
+            match (wa.reset_time_ms, wb.reset_time_ms) {
+                (None, None) => true,
+                (Some(ra), Some(rb)) => ra.abs_diff(rb) <= QUOTA_RESET_EQUALITY_TOLERANCE_MS as u64,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn provider_quotas_semantically_equal(a: &ProviderQuota, b: &ProviderQuota) -> bool {
+    quota_windows_semantically_equal(a.five_hour.as_ref(), b.five_hour.as_ref())
+        && quota_windows_semantically_equal(a.weekly.as_ref(), b.weekly.as_ref())
+}
+
+/// Compare two `ProviderQuotaSummary` snapshots for semantic equivalence so unchanged
+/// cached host payloads preserve their original `changed_at_ms` timestamp despite tiny
+/// float or +/-1s `reset_in_seconds` jitter.
+pub fn quota_summaries_semantically_equal(
+    a: &ProviderQuotaSummary,
+    b: &ProviderQuotaSummary,
+) -> bool {
+    if !provider_quotas_semantically_equal(&a.google, &b.google)
+        || !provider_quotas_semantically_equal(&a.claude, &b.claude)
+        || !provider_quotas_semantically_equal(&a.argon, &b.argon)
+    {
+        return false;
+    }
+
+    let mut a_extras: Vec<(String, &ProviderQuota)> = a
+        .extras
+        .iter()
+        .filter(|e| !is_openai_provider_key(&e.key))
+        .map(|e| (e.key.trim().to_ascii_lowercase(), &e.quota))
+        .collect();
+    let mut b_extras: Vec<(String, &ProviderQuota)> = b
+        .extras
+        .iter()
+        .filter(|e| !is_openai_provider_key(&e.key))
+        .map(|e| (e.key.trim().to_ascii_lowercase(), &e.quota))
+        .collect();
+    if a_extras.len() != b_extras.len() {
+        return false;
+    }
+    a_extras.sort_by(|x, y| x.0.cmp(&y.0));
+    b_extras.sort_by(|x, y| x.0.cmp(&y.0));
+    a_extras
+        .iter()
+        .zip(b_extras.iter())
+        .all(|((ka, qa), (kb, qb))| ka == kb && provider_quotas_semantically_equal(qa, qb))
 }
 
 fn is_leap_year(year: i64) -> bool {

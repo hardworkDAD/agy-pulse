@@ -12,10 +12,12 @@ use agy_pulse::config::{
     DisplayConfig, LanguageSetting, PulseConfig, QuotaStyle, ThresholdsConfig,
 };
 use agy_pulse::domain::{
-    CriticalWindow, HostIdentity, ProviderQuota, ProviderQuotaSummary, PulseSnapshot, QuotaWindow,
-    QuotaWindowKind, RECENTLY_EXPIRED_QUOTA_GRACE_MS, format_quota_percent, format_reset_countdown,
-    format_reset_duration, has_valid_provider_quota, is_quota_window_expired,
+    CriticalWindow, HostIdentity, NamedProviderQuota, ProviderQuota, ProviderQuotaSummary,
+    PulseSnapshot, QuotaFreshness, QuotaWindow, QuotaWindowKind, RECENTLY_EXPIRED_QUOTA_GRACE_MS,
+    format_quota_percent, format_reset_countdown, format_reset_duration, format_unchanged_age,
+    has_displayable_provider_quota, has_valid_provider_quota, is_quota_window_expired,
     is_quota_window_recently_expired, parse_iso8601_to_epoch_ms, pick_critical_window,
+    pick_recently_expired_window, quota_summaries_semantically_equal, should_show_quota_stale_hint,
 };
 use agy_pulse::ingest::HostReader;
 use agy_pulse::platform::TerminalCaps;
@@ -1417,5 +1419,511 @@ fn e2e_recently_expired_quota_grace_renders_dimmed_pending_refresh_state() {
     assert!(
         plain_old.contains("Google 5h   [░░░░░░]   --"),
         "window expired >20m must revert to --:\n{plain_old}"
+    );
+}
+
+#[test]
+fn pure_domain_quota_freshness_displayable_and_semantic_equality() {
+    let now_ms = 1_788_500_000_000_i64;
+
+    // 1) All windows recently expired (within 20m): invalid for active-only check,
+    //    but displayable for pending-refresh rendering!
+    let all_recent_expired = ProviderQuotaSummary {
+        google: ProviderQuota {
+            five_hour: Some(QuotaWindow {
+                remaining_fraction: 0.42,
+                reset_time_ms: Some(now_ms - 3 * 60 * 1000),
+            }),
+            weekly: Some(QuotaWindow {
+                remaining_fraction: 0.65,
+                reset_time_ms: Some(now_ms - 5 * 60 * 1000),
+            }),
+        },
+        ..Default::default()
+    };
+    assert!(!has_valid_provider_quota(&all_recent_expired, now_ms));
+    assert!(has_displayable_provider_quota(&all_recent_expired, now_ms));
+    let picked = pick_recently_expired_window(&all_recent_expired.google, now_ms).unwrap();
+    assert_eq!(picked.kind, QuotaWindowKind::FiveHour);
+    assert!((picked.window.remaining_fraction - 0.42).abs() < 1e-9);
+
+    // Expired >20m -> neither valid nor displayable
+    let all_long_expired = ProviderQuotaSummary {
+        google: ProviderQuota {
+            five_hour: Some(QuotaWindow {
+                remaining_fraction: 0.42,
+                reset_time_ms: Some(now_ms - RECENTLY_EXPIRED_QUOTA_GRACE_MS - 1),
+            }),
+            weekly: None,
+        },
+        ..Default::default()
+    };
+    assert!(!has_valid_provider_quota(&all_long_expired, now_ms));
+    assert!(!has_displayable_provider_quota(&all_long_expired, now_ms));
+    assert!(pick_recently_expired_window(&all_long_expired.google, now_ms).is_none());
+
+    // 2) Semantic equality tolerates +/-1s reset jitter and extra ordering, catches real changes.
+    let q_a = ProviderQuotaSummary {
+        google: ProviderQuota {
+            five_hour: Some(QuotaWindow {
+                remaining_fraction: 0.80,
+                reset_time_ms: Some(now_ms + 3_600_000),
+            }),
+            weekly: None,
+        },
+        extras: vec![
+            NamedProviderQuota {
+                key: "Zeta".to_string(),
+                quota: ProviderQuota {
+                    five_hour: Some(QuotaWindow {
+                        remaining_fraction: 0.50,
+                        reset_time_ms: Some(now_ms + 7_200_000),
+                    }),
+                    weekly: None,
+                },
+            },
+            NamedProviderQuota {
+                key: "openai".to_string(),
+                quota: ProviderQuota {
+                    five_hour: Some(QuotaWindow {
+                        remaining_fraction: 0.10,
+                        reset_time_ms: None,
+                    }),
+                    weekly: None,
+                },
+            },
+        ],
+        ..Default::default()
+    };
+    let q_b_jitter = ProviderQuotaSummary {
+        google: ProviderQuota {
+            five_hour: Some(QuotaWindow {
+                remaining_fraction: 0.800_000_1,
+                reset_time_ms: Some(now_ms + 3_601_000),
+            }),
+            weekly: None,
+        },
+        extras: vec![NamedProviderQuota {
+            key: "zeta".to_string(),
+            quota: ProviderQuota {
+                five_hour: Some(QuotaWindow {
+                    remaining_fraction: 0.50,
+                    reset_time_ms: Some(now_ms + 7_199_000),
+                }),
+                weekly: None,
+            },
+        }],
+        ..Default::default()
+    };
+    assert!(quota_summaries_semantically_equal(&q_a, &q_b_jitter));
+
+    let mut q_c_changed = q_b_jitter.clone();
+    q_c_changed
+        .google
+        .five_hour
+        .as_mut()
+        .unwrap()
+        .remaining_fraction = 0.79;
+    assert!(!quota_summaries_semantically_equal(&q_a, &q_c_changed));
+
+    let mut q_d_reset_jumped = q_b_jitter.clone();
+    q_d_reset_jumped
+        .google
+        .five_hour
+        .as_mut()
+        .unwrap()
+        .reset_time_ms = Some(now_ms + 3_600_000 + 5 * 3_600_000);
+    assert!(!quota_summaries_semantically_equal(&q_a, &q_d_reset_jumped));
+
+    // 3) Stale-hint threshold and age formatting
+    assert_eq!(format_unchanged_age(59_999), None);
+    assert_eq!(format_unchanged_age(180_000), Some("3m".to_string()));
+    assert_eq!(format_unchanged_age(3_720_000), Some("1h2m".to_string()));
+
+    // Fresh (changed == observed) -> false
+    assert!(!should_show_quota_stale_hint(
+        &QuotaFreshness {
+            changed_at_ms: now_ms,
+            spend_since_change_usd: 1.0,
+            tokens_since_change: 1000,
+            steps_since_change: 1,
+        },
+        now_ms
+    ));
+    // >= 1m unchanged, < $0.01 spend -> false
+    assert!(!should_show_quota_stale_hint(
+        &QuotaFreshness {
+            changed_at_ms: now_ms - 180_000,
+            spend_since_change_usd: 0.004,
+            tokens_since_change: 500,
+            steps_since_change: 1,
+        },
+        now_ms
+    ));
+    // >= 1m unchanged, >= $0.01 spend -> true
+    assert!(should_show_quota_stale_hint(
+        &QuotaFreshness {
+            changed_at_ms: now_ms - 180_000,
+            spend_since_change_usd: 0.02,
+            tokens_since_change: 2_000,
+            steps_since_change: 1,
+        },
+        now_ms
+    ));
+    // < 1m unchanged, small spend ($0.02 < $0.05) -> false
+    assert!(!should_show_quota_stale_hint(
+        &QuotaFreshness {
+            changed_at_ms: now_ms - 20_000,
+            spend_since_change_usd: 0.02,
+            tokens_since_change: 2_000,
+            steps_since_change: 1,
+        },
+        now_ms
+    ));
+    // < 1m unchanged, large immediate spend ($0.08 >= $0.05) -> true
+    assert!(should_show_quota_stale_hint(
+        &QuotaFreshness {
+            changed_at_ms: now_ms - 20_000,
+            spend_since_change_usd: 0.08,
+            tokens_since_change: 12_000,
+            steps_since_change: 1,
+        },
+        now_ms
+    ));
+}
+
+#[test]
+fn e2e_all_windows_recently_expired_still_render_table_and_compact_pending_refresh() {
+    let env = IsolatedEnv::new();
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let expired_3m_ago = epoch_secs_to_iso8601_utc(now_secs - 3 * 60);
+    let expired_25m_ago = epoch_secs_to_iso8601_utc(now_secs - 25 * 60);
+
+    // Only a recently-expired 5h window (no active windows at all!)
+    let payload_only_recent = serde_json::json!({
+        "plan_tier": "Pro",
+        "quota": {
+            "gemini-5h": { "remaining_fraction": 0.42, "reset_time": expired_3m_ago }
+        }
+    })
+    .to_string();
+
+    // 1) Table mode must NOT disappear; must render dimmed 42% ~now
+    fs::write(
+        env.workspace_dir.join("agy-pulse.config.json"),
+        serde_json::json!({ "display": { "quotaStyle": "table" } }).to_string(),
+    )
+    .unwrap();
+    let (code_tbl, out_tbl, err_tbl) = env.run_stdin(
+        &agy_pulse_bin(),
+        &payload_only_recent,
+        &[("COLUMNS", "120"), ("AGY_PULSE_FORCE_UNICODE", "1")],
+    );
+    assert_eq!(code_tbl, 0);
+    assert_eq!(err_tbl, "");
+    let plain_tbl = strip_ansi(&out_tbl);
+    assert!(
+        plain_tbl.contains("Google 5h   [███░░░]  42% ~now"),
+        "all-recently-expired table must render dimmed ~now instead of vanishing:\n{plain_tbl}"
+    );
+    assert!(
+        out_tbl.contains("\x1b[90m[███░░░]\x1b[0m \x1b[90m 42%\x1b[0m \x1b[90m~now  \x1b[0m"),
+        "all-recently-expired table must use dimmed styling:\n{out_tbl:?}"
+    );
+
+    // 2) Compact mode must render dimmed Google: 42% ~now instead of disappearing
+    fs::write(
+        env.workspace_dir.join("agy-pulse.config.json"),
+        serde_json::json!({ "display": { "quotaStyle": "compact" } }).to_string(),
+    )
+    .unwrap();
+    let (code_cmp, out_cmp, err_cmp) = env.run_stdin(
+        &agy_pulse_bin(),
+        &payload_only_recent,
+        &[("COLUMNS", "120"), ("AGY_PULSE_FORCE_UNICODE", "1")],
+    );
+    assert_eq!(code_cmp, 0);
+    assert_eq!(err_cmp, "");
+    let plain_cmp = strip_ansi(&out_cmp);
+    assert!(
+        plain_cmp.contains("Google: 42% ~now"),
+        "compact mode must render dimmed ~now when provider has only recently-expired window:\n{plain_cmp}"
+    );
+    assert!(
+        out_cmp.contains("\x1b[90mGoogle: 42% ~now\x1b[0m"),
+        "compact pending-refresh segment must use secondary gray styling:\n{out_cmp:?}"
+    );
+
+    // 3) Beyond 20m grace with no active windows -> both table and compact hide quota section
+    let payload_only_old = serde_json::json!({
+        "plan_tier": "Pro",
+        "quota": {
+            "gemini-5h": { "remaining_fraction": 0.42, "reset_time": expired_25m_ago }
+        }
+    })
+    .to_string();
+    let (code_old_cmp, out_old_cmp, _) = env.run_stdin(
+        &agy_pulse_bin(),
+        &payload_only_old,
+        &[("COLUMNS", "120"), ("AGY_PULSE_FORCE_UNICODE", "1")],
+    );
+    assert_eq!(code_old_cmp, 0);
+    assert!(
+        !strip_ansi(&out_old_cmp).contains("Google"),
+        "compact mode must hide quota expired >20m:\n{}",
+        strip_ansi(&out_old_cmp)
+    );
+}
+
+#[test]
+fn pure_render_quota_stale_spend_hint_bilingual_ascii_and_narrow_clipping() {
+    let now_ms = 1_788_500_000_000_i64;
+    let base_snapshot = PulseSnapshot {
+        observed_at_ms: now_ms,
+        host: HostIdentity {
+            plan_tier: Some("Pro".to_string()),
+            ..Default::default()
+        },
+        quota: Some(ProviderQuotaSummary {
+            google: ProviderQuota {
+                five_hour: Some(QuotaWindow {
+                    remaining_fraction: 0.80,
+                    reset_time_ms: Some(now_ms + 3 * 3600 * 1000),
+                }),
+                weekly: Some(QuotaWindow {
+                    remaining_fraction: 0.65,
+                    reset_time_ms: Some(now_ms + 5 * 86_400 * 1000),
+                }),
+            },
+            ..Default::default()
+        }),
+        quota_freshness: Some(QuotaFreshness {
+            changed_at_ms: now_ms - 3 * 60 * 1000,
+            spend_since_change_usd: 0.45,
+            tokens_since_change: 120_000,
+            steps_since_change: 4,
+        }),
+        ..Default::default()
+    };
+
+    let make_cfg = |style: QuotaStyle, lang: LanguageSetting| PulseConfig {
+        display: DisplayConfig {
+            show_current_dir: Some(false),
+            show_context_monitor: Some(false),
+            show_model_cache: Some(false),
+            quota_style: style,
+            ..DisplayConfig::builtin_defaults()
+        },
+        language: lang,
+        ..Default::default()
+    };
+
+    // 1) EN Unicode Table
+    let en_tbl = strip_ansi(&render_statusline(
+        &base_snapshot,
+        &make_cfg(QuotaStyle::Table, LanguageSetting::En),
+        &TerminalCaps {
+            unicode: true,
+            columns: Some(120),
+        },
+        LanguageSetting::En,
+    ));
+    assert!(
+        en_tbl.contains("  Quota unchanged 3m · +$0.450 since (pending refresh)"),
+        "EN table stale hint missing:\n{en_tbl}"
+    );
+
+    // 2) ZH Unicode Table
+    let zh_tbl = strip_ansi(&render_statusline(
+        &base_snapshot,
+        &make_cfg(QuotaStyle::Table, LanguageSetting::Zh),
+        &TerminalCaps {
+            unicode: true,
+            columns: Some(120),
+        },
+        LanguageSetting::Zh,
+    ));
+    assert!(
+        zh_tbl.contains("  配额 3m 未变 · 期间已消费 +$0.450（待宿主刷新）"),
+        "ZH table stale hint missing:\n{zh_tbl}"
+    );
+
+    // 3) EN ASCII Table (no non-ASCII glyphs) + narrow clipping
+    let en_ascii = render_statusline(
+        &base_snapshot,
+        &make_cfg(QuotaStyle::Table, LanguageSetting::En),
+        &TerminalCaps {
+            unicode: false,
+            columns: Some(42),
+        },
+        LanguageSetting::En,
+    );
+    let en_ascii_plain = strip_ansi(&en_ascii);
+    assert!(!en_ascii_plain.contains('·'));
+    for line in en_ascii.lines() {
+        assert!(
+            ansi_display_width(line) <= 42,
+            "narrow table line exceeded 42 cols: {}",
+            strip_ansi(line)
+        );
+    }
+
+    // 4) Compact mode EN & ZH
+    let en_cmp = strip_ansi(&render_statusline(
+        &base_snapshot,
+        &make_cfg(QuotaStyle::Compact, LanguageSetting::En),
+        &TerminalCaps {
+            unicode: true,
+            columns: Some(120),
+        },
+        LanguageSetting::En,
+    ));
+    assert_eq!(en_cmp, "Pro\nGoogle: 65%  (unchanged 3m, +$0.450)");
+
+    let zh_cmp = strip_ansi(&render_statusline(
+        &base_snapshot,
+        &make_cfg(QuotaStyle::Compact, LanguageSetting::Zh),
+        &TerminalCaps {
+            unicode: true,
+            columns: Some(120),
+        },
+        LanguageSetting::Zh,
+    ));
+    assert_eq!(zh_cmp, "Pro\nGoogle: 65%  (3m未变 +$0.450)");
+
+    // 5) Fresh snapshot (spend == 0) renders ZERO hint
+    let mut fresh_snap = base_snapshot.clone();
+    fresh_snap.quota_freshness = Some(QuotaFreshness {
+        changed_at_ms: now_ms,
+        spend_since_change_usd: 0.0,
+        tokens_since_change: 0,
+        steps_since_change: 0,
+    });
+    let fresh_cmp = strip_ansi(&render_statusline(
+        &fresh_snap,
+        &make_cfg(QuotaStyle::Compact, LanguageSetting::En),
+        &TerminalCaps {
+            unicode: true,
+            columns: Some(120),
+        },
+        LanguageSetting::En,
+    ));
+    assert_eq!(fresh_cmp, "Pro\nGoogle: 65%");
+}
+
+#[test]
+fn e2e_statusline_shows_local_spend_hint_when_host_quota_unchanged_and_clears_on_update() {
+    let env = IsolatedEnv::new();
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let now_ms = now_secs * 1000;
+    let future_5h = epoch_secs_to_iso8601_utc(now_secs + 3 * 3600);
+    let future_week = epoch_secs_to_iso8601_utc(now_secs + 5 * 86_400);
+
+    fs::write(
+        env.workspace_dir.join("agy-pulse.config.json"),
+        serde_json::json!({
+            "language": "en",
+            "display": { "quotaStyle": "table" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let unchanged_payload = serde_json::json!({
+        "email": "lag.user@example.com",
+        "plan_tier": "Pro",
+        "quota": {
+            "gemini-5h": { "remaining_fraction": 0.80, "reset_time": future_5h },
+            "gemini-weekly": { "remaining_fraction": 0.70, "reset_time": future_week }
+        }
+    })
+    .to_string();
+
+    // Turn 1: initial quota observation -> no stale hint shown.
+    let (code1, out1, err1) = env.run_stdin(
+        &agy_pulse_bin(),
+        &unchanged_payload,
+        &[("COLUMNS", "120"), ("AGY_PULSE_FORCE_UNICODE", "1")],
+    );
+    assert_eq!(code1, 0, "stderr={err1}");
+    let plain1 = strip_ansi(&out1);
+    assert!(plain1.contains("Google 5h   [█████░]  80%"));
+    assert!(
+        !plain1.contains("Quota unchanged"),
+        "initial observation must not show stale hint:\n{plain1}"
+    );
+
+    // Simulate 3 minutes elapsed since quota changed + $0.32 spent locally after changed_at_ms.
+    let ledger_path = env.data_dir.join("agy-pulse-ledger.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&ledger_path).unwrap();
+        let dev_id: String = conn
+            .query_row(
+                "SELECT value FROM ledger_meta WHERE key = 'local_device_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let backdated_changed_ms = now_ms - 3 * 60_000;
+        conn.execute(
+            "UPDATE quota_snapshots SET observed_at_ms = ?1, changed_at_ms = ?1 WHERE account_id = 'lag.user@example.com'",
+            rusqlite::params![backdated_changed_ms],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO telemetry_steps (
+               step_uid, conversation_id, gen_idx, entry_idx, step_index, ts_ms,
+               model, raw_model, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
+               cost_usd, source, account_id, device_id
+             ) VALUES (
+               'lag-step-1', 'lag-conv', 0, 0, 1, ?1,
+               'Carbon', 'gemini-4-carbon', 8000, 2000, 0, 1200,
+               0.32, 'cli', 'lag.user@example.com', ?2
+             )",
+            rusqlite::params![backdated_changed_ms + 60_000, dev_id],
+        )
+        .unwrap();
+    }
+
+    // Turn 2: host still sends exact same cached quota -> statusline surfaces local spend hint!
+    let (code2, out2, err2) = env.run_stdin(
+        &agy_pulse_bin(),
+        &unchanged_payload,
+        &[("COLUMNS", "120"), ("AGY_PULSE_FORCE_UNICODE", "1")],
+    );
+    assert_eq!(code2, 0, "stderr={err2}");
+    let plain2 = strip_ansi(&out2);
+    assert!(
+        plain2.contains("Quota unchanged") && plain2.contains("+$0.320 since (pending refresh)"),
+        "unchanged host quota with local spend must show stale hint:\n{plain2}"
+    );
+
+    // Turn 3: host finally refreshes quota (0.80 -> 0.74) -> stale hint disappears immediately!
+    let updated_payload = serde_json::json!({
+        "email": "lag.user@example.com",
+        "plan_tier": "Pro",
+        "quota": {
+            "gemini-5h": { "remaining_fraction": 0.74, "reset_time": future_5h },
+            "gemini-weekly": { "remaining_fraction": 0.70, "reset_time": future_week }
+        }
+    })
+    .to_string();
+    let (code3, out3, err3) = env.run_stdin(
+        &agy_pulse_bin(),
+        &updated_payload,
+        &[("COLUMNS", "120"), ("AGY_PULSE_FORCE_UNICODE", "1")],
+    );
+    assert_eq!(code3, 0, "stderr={err3}");
+    let plain3 = strip_ansi(&out3);
+    assert!(plain3.contains("Google 5h   [████░░]  74%"));
+    assert!(
+        !plain3.contains("Quota unchanged"),
+        "updated host quota must immediately clear stale hint:\n{plain3}"
     );
 }
