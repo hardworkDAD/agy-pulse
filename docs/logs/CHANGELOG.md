@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.1.1] - 2026-12-08
+
+### Added
+- **Served/Deployment Model ID Extraction (`gen_metadata.data` `f1.f19`)**:
+  - Decoded `f1.f19` actual request/deployment model IDs (with `f1.f22` fallback and lightweight tokenless-row support) from active main-conversation SQLite `gen_metadata.data`, upgrading `_db_perf` cache schema to v6.
+  - Surfaced non-redundant grey-test aliases, deployment suffixes, and effort downgrades in the **Statusline** (e.g., `Gemini 4 Neon (XHigh) [neon-s]`) with strict model/effort switch anti-staleness guards in both live ingest and thin-client snapshot merges.
+  - Persisted `f1.f19` preferentially into `telemetry_steps.raw_model` in the **Ledger**, enabling `agypl stats --model <served-id>` filtering while preserving family-level pricing and aggregation.
+
+### Changed & Fixed
+- **Quota Freshness, Security & Cross-Platform Hardening**:
+  - Included post-v2.1.0 fixes for quota value freshness tracking, omitted `0%` fraction / recently expired 5 h window preservation, cross-account isolation, Windows detached process isolation, UTF-8 / `memchr` ingest safety, S3/CF Worker sync hardening, Dashboard HTTP/CSRF limits, and SQLite index pushdown.
+
 ## [2.1.0] - 2026-11-28
 
 ### Added
