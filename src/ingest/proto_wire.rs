@@ -14,6 +14,8 @@ pub(super) const MAX_VALID_TTFT_SEC: f64 = 600.0;
 pub struct GenerationTelemetryStep {
     pub model_key: String,
     pub step_model: String,
+    /// Actual request/deployment model ID from `f1.f19` (if present and valid).
+    pub served_model: Option<String>,
     pub input_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
@@ -34,6 +36,12 @@ pub struct GenerationMetadataRow {
     pub parent_cascade_id: Option<String>,
     pub root_cascade_id: Option<String>,
     pub cascade_id: Option<String>,
+    /// Latest `f1.f19` actual request/deployment model ID observed in this row
+    /// (even when token usage submessage `f4` is absent).
+    pub row_served_model: Option<String>,
+    /// Paired display/logical model name (`f21 || f19 || f22 || f20["model_enum"]`)
+    /// for `row_served_model`.
+    pub row_served_model_display: Option<String>,
     pub steps: Vec<GenerationTelemetryStep>,
 }
 
@@ -376,12 +384,17 @@ pub(super) fn extract_gen_metadata_row_details(idx: i64, buf: &[u8]) -> Generati
     let mut parent_cascade_id: Option<String> = None;
     let mut root_cascade_id: Option<String> = None;
     let mut cascade_id: Option<String> = None;
+    let mut row_served_with_tokens: Option<(String, String)> = None;
+    let mut row_served_any: Option<(String, String)> = None;
 
     for f1 in pb_get_all_sub(buf, 1) {
         let trimmed_display = pb_get_string(f1, 21)
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
         let trimmed_raw = pb_get_string(f1, 19)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let trimmed_alt = pb_get_string(f1, 22)
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
         let mut trimmed_enum = String::new();
@@ -420,10 +433,14 @@ pub(super) fn extract_gen_metadata_row_details(idx: i64, buf: &[u8]) -> Generati
             }
         }
 
+        let served_model =
+            (!trimmed_raw.is_empty() && trimmed_raw.len() <= 200).then(|| trimmed_raw.clone());
         let step_model = if !trimmed_display.is_empty() {
             trimmed_display
         } else if !trimmed_raw.is_empty() {
             trimmed_raw
+        } else if !trimmed_alt.is_empty() {
+            trimmed_alt
         } else {
             trimmed_enum
         };
@@ -459,6 +476,14 @@ pub(super) fn extract_gen_metadata_row_details(idx: i64, buf: &[u8]) -> Generati
             || output_tokens > 0
             || cache_read_tokens > 0
             || cache_write_tokens > 0;
+
+        if let Some(ref s) = served_model {
+            row_served_any = Some((s.clone(), step_model.clone()));
+            if has_other_tokens || valid_stream {
+                row_served_with_tokens = Some((s.clone(), step_model.clone()));
+            }
+        }
+
         if system_prompt_tokens == 0 && !has_other_tokens && !valid_ttft {
             continue;
         }
@@ -466,6 +491,7 @@ pub(super) fn extract_gen_metadata_row_details(idx: i64, buf: &[u8]) -> Generati
         let step = GenerationTelemetryStep {
             model_key,
             step_model,
+            served_model,
             input_tokens,
             cache_read_tokens,
             cache_write_tokens,
@@ -485,12 +511,19 @@ pub(super) fn extract_gen_metadata_row_details(idx: i64, buf: &[u8]) -> Generati
     }
 
     entries.extend(system_prompt_only_entries);
+    let (row_served_model, row_served_model_display) =
+        match row_served_with_tokens.or(row_served_any) {
+            Some((s, disp)) => (Some(s), Some(disp)),
+            None => (None, None),
+        };
     GenerationMetadataRow {
         idx,
         step_indices,
         parent_cascade_id,
         root_cascade_id,
         cascade_id,
+        row_served_model,
+        row_served_model_display,
         steps: entries,
     }
 }

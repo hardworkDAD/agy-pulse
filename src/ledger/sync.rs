@@ -487,7 +487,10 @@ fn build_ingestion_records(target: &IngestionTarget<'_>) -> Option<IngestedConve
                 step_index,
                 ts_ms,
                 model: entry.model_key.clone(),
-                raw_model: entry.step_model.clone(),
+                raw_model: entry
+                    .served_model
+                    .clone()
+                    .unwrap_or_else(|| entry.step_model.clone()),
                 input_tokens: i64::try_from(entry.input_tokens).unwrap_or(i64::MAX),
                 cache_read_tokens: i64::try_from(entry.cache_read_tokens).unwrap_or(i64::MAX),
                 cache_write_tokens: i64::try_from(entry.cache_write_tokens).unwrap_or(i64::MAX),

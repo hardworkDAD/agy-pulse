@@ -120,13 +120,50 @@ pub(super) fn resolve_monitor_model_label(snapshot: &PulseSnapshot) -> String {
                     name = format!("{name} ({trimmed})");
                 }
             }
+            if let Some(served) = snapshot.served_model.as_deref()
+                && crate::domain::should_show_served_model_badge(model, served)
+            {
+                let served_clean = sanitize_terminal_text(served, 40);
+                if !served_clean.is_empty()
+                    && !name
+                        .to_ascii_lowercase()
+                        .contains(&format!("[{}]", served_clean.to_ascii_lowercase()))
+                {
+                    name = format!("{name} [{served_clean}]");
+                }
+            }
             return sanitize_terminal_text(&name, 80);
         }
     }
     if let Some(lt_model) = snapshot.last_turn_model.as_deref()
         && !lt_model.trim().is_empty()
     {
-        let resolved = resolve_model_display_name(lt_model.trim(), None);
+        let lt_trimmed = lt_model.trim();
+        let resolved = resolve_model_display_name(lt_trimmed, None);
+        let mut name = resolved.clone();
+        if let Some(served) = snapshot.served_model.as_deref() {
+            let temp_model = crate::domain::ModelIdentity {
+                id: lt_trimmed.to_string(),
+                display_name: resolved,
+                effort: None,
+            };
+            if crate::domain::should_show_served_model_badge(&temp_model, served) {
+                let served_clean = sanitize_terminal_text(served, 40);
+                if !served_clean.is_empty()
+                    && !name
+                        .to_ascii_lowercase()
+                        .contains(&format!("[{}]", served_clean.to_ascii_lowercase()))
+                {
+                    name = format!("{name} [{served_clean}]");
+                }
+            }
+        }
+        return sanitize_terminal_text(&name, 80);
+    }
+    if let Some(served) = snapshot.served_model.as_deref()
+        && !served.trim().is_empty()
+    {
+        let resolved = resolve_model_display_name(served.trim(), None);
         return sanitize_terminal_text(&resolved, 80);
     }
     "Unknown Model".to_string()

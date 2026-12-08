@@ -29,7 +29,7 @@ const MAX_UNCACHED_PERF_DBS_PER_CALL: usize = 48;
 const MAX_UNCACHED_WAL_COPY_DBS_PER_CALL: usize = 4;
 const COMPACTION_LIMIT_RECHECK_MS: i64 = 300_000;
 const MAX_USER_TURN_SCAN_BYTES: u64 = 32 * 1024 * 1024;
-const PERF_DB_SCHEMA_VERSION: u32 = 5;
+const PERF_DB_SCHEMA_VERSION: u32 = 6;
 
 /// Pure-data conversation SQLite record exported by `HostReader` for downstream `ledger` use.
 /// Never leaks `rusqlite::Connection` or raw Protobuf bytes.
@@ -96,6 +96,10 @@ struct DbPerfCacheEntry {
     total_cost_usd: f64,
     updated_at: i64,
     last_access_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_served_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_served_model_display: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -169,6 +173,8 @@ pub(super) struct CascadeDbCostTree {
 pub(super) struct ResolvedModelPerf {
     pub models: BTreeMap<String, ModelPerfSummary>,
     pub cascade_cost_tree: Option<CascadeDbCostTree>,
+    pub main_served_model: Option<String>,
+    pub main_served_model_display: Option<String>,
 }
 
 pub(super) fn extract_transcript_context(
@@ -583,6 +589,10 @@ struct RawDbTelemetry {
     max_step_index: Option<u64>,
     total_token_steps: u64,
     max_gen_idx: i64,
+    last_served_model: Option<String>,
+    last_served_model_display: Option<String>,
+    last_served_gen_idx: Option<i64>,
+    last_served_has_output: bool,
 }
 
 fn accumulate_decoded_row_into_telemetry(
@@ -609,6 +619,19 @@ fn accumulate_decoded_row_into_telemetry(
             || step.output_tokens > 0
             || step.cache_read_tokens > 0
             || step.cache_write_tokens > 0;
+        if let Some(ref s) = step.served_model {
+            let has_real_output =
+                step.output_tokens > 0 || step.cache_read_tokens > 0 || step.valid_stream;
+            if state.last_served_gen_idx.is_none_or(|prev| {
+                decoded.idx > prev
+                    || (decoded.idx == prev && (!state.last_served_has_output || has_real_output))
+            }) {
+                state.last_served_model = Some(s.clone());
+                state.last_served_model_display = Some(step.step_model.clone());
+                state.last_served_gen_idx = Some(decoded.idx);
+                state.last_served_has_output = has_real_output;
+            }
+        }
         if !step.valid_stream && !step.valid_ttft && !has_any_token {
             continue;
         }
@@ -681,6 +704,16 @@ fn accumulate_decoded_row_into_telemetry(
             state.total_token_steps = state.total_token_steps.saturating_add(1);
         }
     }
+    if let Some(ref s) = decoded.row_served_model
+        && state
+            .last_served_gen_idx
+            .is_none_or(|prev| decoded.idx > prev)
+    {
+        state.last_served_model = Some(s.clone());
+        state.last_served_model_display = decoded.row_served_model_display.clone();
+        state.last_served_gen_idx = Some(decoded.idx);
+        state.last_served_has_output = false;
+    }
 }
 
 fn accumulate_row_into_telemetry(
@@ -703,6 +736,10 @@ fn raw_telemetry_from_conversation_record(rec: &ConversationDbRecord) -> RawDbTe
         max_step_index: None,
         total_token_steps: 0,
         max_gen_idx: 0,
+        last_served_model: None,
+        last_served_model_display: None,
+        last_served_gen_idx: None,
+        last_served_has_output: false,
     };
     for row in &rec.gen_rows {
         accumulate_decoded_row_into_telemetry(
@@ -756,6 +793,10 @@ fn query_raw_db_telemetry(db_path: &Path) -> Option<RawDbTelemetry> {
             max_step_index: None,
             total_token_steps: 0,
             max_gen_idx: 0,
+            last_served_model: None,
+            last_served_model_display: None,
+            last_served_gen_idx: None,
+            last_served_has_output: false,
         };
         match conn.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx ASC") {
             Ok(mut stmt) => {
@@ -1151,6 +1192,8 @@ pub(super) fn resolve_model_perf_stats(
                 total_cost_usd: telemetry.total_cost_usd,
                 updated_at: self.now_ms,
                 last_access_at: self.next_access_at,
+                last_served_model: telemetry.last_served_model,
+                last_served_model_display: telemetry.last_served_model_display,
             };
             self.next_access_at += 1;
             self.loaded_by_path
@@ -1689,9 +1732,36 @@ pub(super) fn resolve_model_perf_stats(
         }
     }
 
+    let (main_served_model, main_served_model_display) = if let Some(main_id) = effective_conv_id {
+        let main_rec = active_db_path
+            .as_ref()
+            .and_then(|p| loaded_by_path.get(p))
+            .or_else(|| {
+                loaded_by_path.iter().find_map(|(db_path, record)| {
+                    let db_conv_id = if !record.conversation_id.is_empty() {
+                        record.conversation_id.as_str()
+                    } else {
+                        db_path.file_stem().and_then(|s| s.to_str()).unwrap_or("")
+                    };
+                    (db_conv_id == main_id).then_some(record)
+                })
+            });
+        match main_rec {
+            Some(rec) => (
+                rec.last_served_model.clone(),
+                rec.last_served_model_display.clone(),
+            ),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
     ResolvedModelPerf {
         models,
         cascade_cost_tree,
+        main_served_model,
+        main_served_model_display,
     }
 }
 

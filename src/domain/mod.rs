@@ -17,7 +17,8 @@ pub use model::{
     ChildModelSpeed, ContextWindowSnapshot, CostSnapshot, HostIdentity, ImageQuotaExhausted,
     ModelIdentity, ModelTokenTotals, PulseSnapshot, TokenUsage, TurnCacheMetrics, TurnPeakByMode,
     WorkspaceInfo, WorkspaceMetadata, calculate_turn_cache_metrics, compact_model_name,
-    is_usage_cache_inclusive, model_includes_cache_in_input, resolve_model_display_name,
+    is_usage_cache_inclusive, model_includes_cache_in_input, resolve_active_served_model,
+    resolve_model_display_name, should_show_served_model_badge, split_model_effort_suffix,
 };
 pub use pricing::{ModelPricing, calculate_token_cost};
 pub use quota::{

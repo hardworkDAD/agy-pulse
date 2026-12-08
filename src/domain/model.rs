@@ -155,6 +155,10 @@ pub struct PulseSnapshot {
     pub observed_at_ms: i64,
     pub quota: Option<ProviderQuotaSummary>,
     pub quota_freshness: Option<QuotaFreshness>,
+    /// Actual request/deployment model ID extracted from the active conversation's
+    /// latest `gen_metadata.data` protobuf field `f1.f19` (e.g. `neon-s`, `gemini-3.8-flash-n`).
+    #[serde(default)]
+    pub served_model: Option<String>,
 }
 
 pub(super) const MODEL_DISPLAY_NAMES: &[(&str, &str)] = &[
@@ -379,4 +383,391 @@ fn contains_word(haystack: &str, word: &str) -> bool {
         start = abs + word.len();
     }
     false
+}
+
+/// Split a trailing effort suffix from a model ID (longest match first, case-insensitive).
+/// Returns `(base_id, Some(normalized_effort))` only when the remaining base prefix is non-empty.
+pub fn split_model_effort_suffix(id: &str) -> (&str, Option<&str>) {
+    let trimmed = id.trim();
+    const SUFFIXES: &[(&str, &str)] = &[
+        ("-extra-high", "xhigh"),
+        ("-extra-low", "minimal"),
+        ("-xhigh", "xhigh"),
+        ("-minimal", "minimal"),
+        ("-medium", "medium"),
+        ("-high", "high"),
+        ("-low", "low"),
+    ];
+    let lower = trimmed.to_ascii_lowercase();
+    for &(suffix, norm) in SUFFIXES {
+        if lower.ends_with(suffix) && trimmed.len() > suffix.len() {
+            let prefix_len = trimmed.len() - suffix.len();
+            if let Some(prefix) = trimmed.get(..prefix_len)
+                && !prefix.is_empty()
+            {
+                return (prefix, Some(norm));
+            }
+        }
+    }
+    (trimmed, None)
+}
+
+fn normalize_effort_tag(effort: &str) -> String {
+    let lower = effort.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "extra high" | "extra-high" | "xhigh" => "xhigh".to_string(),
+        "extra low" | "extra-low" | "minimal" => "minimal".to_string(),
+        _ => lower,
+    }
+}
+
+fn known_model_family(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("orchestrator") {
+        if lower.contains("argon") {
+            return Some("orch-a");
+        }
+        if lower.contains("neon") {
+            return Some("orch-n");
+        }
+        return Some("orch-c");
+    }
+    if lower.contains("hydrogen") {
+        return Some("hydro");
+    }
+    if lower.contains("carbon") {
+        return Some("carbon");
+    }
+    if lower.contains("argon") {
+        return Some("argon");
+    }
+    if lower.contains("neon") {
+        return Some("neon");
+    }
+    if lower.contains("flash") {
+        return Some("flash");
+    }
+    if lower.contains("sonnet") {
+        return Some("sonnet");
+    }
+    if lower.contains("opus") {
+        return Some("opus");
+    }
+    if lower.contains("haiku") {
+        return Some("haiku");
+    }
+    if lower.contains("gpt") {
+        return Some("gpt");
+    }
+    if lower.contains("deepseek") {
+        return Some("deepseek");
+    }
+    if lower.contains("gemini") && lower.contains("pro") {
+        return Some("pro");
+    }
+    None
+}
+
+fn model_families_compatible(active_fam: &str, db_fam: &str) -> bool {
+    active_fam == db_fam
+        || matches!(
+            (active_fam, db_fam),
+            ("orch-n", "neon") | ("orch-a", "argon") | ("orch-c", "carbon")
+        )
+}
+
+/// Resolve the active conversation's actual served model ID (`f1.f19`), guarding against
+/// stale pre-switch DB telemetry when the user switches models in the host UI.
+pub fn resolve_active_served_model(
+    active_model: Option<&ModelIdentity>,
+    last_turn_model: Option<&str>,
+    db_served_model: Option<&str>,
+    db_step_model: Option<&str>,
+) -> Option<String> {
+    let served = db_served_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 200)?;
+
+    let active_fam = active_model
+        .and_then(|m| known_model_family(&m.id))
+        .or_else(|| active_model.and_then(|m| known_model_family(&m.display_name)))
+        .or_else(|| last_turn_model.and_then(known_model_family));
+
+    if let Some(af) = active_fam {
+        let db_fam = db_step_model
+            .and_then(known_model_family)
+            .or_else(|| known_model_family(served));
+        if let Some(df) = db_fam
+            && !model_families_compatible(af, df)
+        {
+            return None;
+        }
+    }
+
+    Some(served.to_string())
+}
+
+fn strip_trailing_parens(s: &str) -> &str {
+    let trimmed = s.trim();
+    if trimmed.ends_with(')')
+        && let Some(open_idx) = trimmed.rfind('(')
+    {
+        return trimmed[..open_idx].trim();
+    }
+    trimmed
+}
+
+fn extract_effort_from_parens(s: &str) -> Option<&'static str> {
+    let trimmed = s.trim();
+    if !trimmed.ends_with(')') {
+        return None;
+    }
+    let open_idx = trimmed.rfind('(')?;
+    let inner = trimmed[open_idx + 1..trimmed.len() - 1]
+        .trim()
+        .to_ascii_lowercase();
+    match inner.as_str() {
+        "extra high" | "extra-high" | "xhigh" => Some("xhigh"),
+        "extra low" | "extra-low" | "minimal" => Some("minimal"),
+        "high" => Some("high"),
+        "medium" => Some("medium"),
+        "low" => Some("low"),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `served` (`f1.f19`) conveys real deployment/routing/effort-downgrade
+/// information beyond the active `ModelIdentity`.
+pub fn should_show_served_model_badge(model: &ModelIdentity, served: &str) -> bool {
+    let served = served.trim();
+    if served.is_empty() || served.len() > 200 {
+        return false;
+    }
+
+    if !model.id.trim().is_empty() && served.eq_ignore_ascii_case(model.id.trim()) {
+        return false;
+    }
+
+    let (s_base, s_eff) = split_model_effort_suffix(served);
+    let (m_base, m_eff) = split_model_effort_suffix(&model.id);
+    let active_eff = model
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_effort_tag)
+        .or_else(|| m_eff.map(str::to_string))
+        .or_else(|| extract_effort_from_parens(&model.display_name).map(str::to_string));
+    let effort_matches = s_eff.is_none() || active_eff.as_deref() == s_eff;
+
+    if !m_base.is_empty() && s_base.eq_ignore_ascii_case(m_base) && effort_matches {
+        return false;
+    }
+
+    if effort_matches {
+        let disp_base = strip_trailing_parens(&model.display_name);
+        if !disp_base.is_empty() {
+            if served.eq_ignore_ascii_case(disp_base) || s_base.eq_ignore_ascii_case(disp_base) {
+                return false;
+            }
+            if let Some(known_disp) =
+                lookup_known_display_name(served).or_else(|| lookup_known_display_name(s_base))
+                && strip_trailing_parens(known_disp).eq_ignore_ascii_case(disp_base)
+            {
+                return false;
+            }
+            let slugged: String = disp_base.split_whitespace().collect::<Vec<_>>().join("-");
+            if !slugged.is_empty()
+                && (served.eq_ignore_ascii_case(&slugged) || s_base.eq_ignore_ascii_case(&slugged))
+            {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_model_effort_suffix_parses_known_and_unknown_suffixes() {
+        assert_eq!(
+            split_model_effort_suffix("gemini-4-neon-extra-high"),
+            ("gemini-4-neon", Some("xhigh"))
+        );
+        assert_eq!(
+            split_model_effort_suffix("gemini-4-neon-xhigh"),
+            ("gemini-4-neon", Some("xhigh"))
+        );
+        assert_eq!(
+            split_model_effort_suffix("gemini-4-neon-low"),
+            ("gemini-4-neon", Some("low"))
+        );
+        assert_eq!(
+            split_model_effort_suffix("gemini-4-neon-medium"),
+            ("gemini-4-neon", Some("medium"))
+        );
+        assert_eq!(
+            split_model_effort_suffix("gemini-4-neon-high"),
+            ("gemini-4-neon", Some("high"))
+        );
+        assert_eq!(
+            split_model_effort_suffix("gemini-4-neon-minimal"),
+            ("gemini-4-neon", Some("minimal"))
+        );
+        assert_eq!(
+            split_model_effort_suffix("gemini-3.5-flash-extra-low"),
+            ("gemini-3.5-flash", Some("minimal"))
+        );
+        assert_eq!(
+            split_model_effort_suffix("GEMINI-4-NEON-XHIGH"),
+            ("GEMINI-4-NEON", Some("xhigh"))
+        );
+        assert_eq!(split_model_effort_suffix("neon-s"), ("neon-s", None));
+        assert_eq!(split_model_effort_suffix("neon-ss"), ("neon-ss", None));
+        assert_eq!(
+            split_model_effort_suffix("gemini-3.8-flash-n"),
+            ("gemini-3.8-flash-n", None)
+        );
+        assert_eq!(split_model_effort_suffix("-high"), ("-high", None));
+    }
+
+    #[test]
+    fn should_show_served_model_badge_distinguishes_aliases_downgrades_and_redundancies() {
+        let neon_xhigh = ModelIdentity {
+            id: "gemini-4-neon-xhigh".to_string(),
+            display_name: "Gemini 4 Neon".to_string(),
+            effort: Some("XHigh".to_string()),
+        };
+        for alias in ["neon-s", "neon-r", "neon-ss", "neon-a", "neon-h"] {
+            assert!(
+                should_show_served_model_badge(&neon_xhigh, alias),
+                "expected badge for {alias}"
+            );
+        }
+        assert!(should_show_served_model_badge(
+            &ModelIdentity {
+                id: "gemini-3.8-flash".to_string(),
+                display_name: "Gemini 3.8 Flash".to_string(),
+                effort: None,
+            },
+            "gemini-3.8-flash-n"
+        ));
+        assert!(should_show_served_model_badge(
+            &ModelIdentity {
+                id: "gemini-4-argon-high".to_string(),
+                display_name: "Gemini 4 Argon (High)".to_string(),
+                effort: Some("High".to_string()),
+            },
+            "gemini-4-argon-d"
+        ));
+        assert!(should_show_served_model_badge(
+            &neon_xhigh,
+            "gemini-4-neon-low"
+        ));
+
+        assert!(!should_show_served_model_badge(
+            &ModelIdentity {
+                id: "claude-sonnet-4-6".to_string(),
+                display_name: "Claude Sonnet 4.6".to_string(),
+                effort: None,
+            },
+            "claude-sonnet-4-6"
+        ));
+        assert!(!should_show_served_model_badge(
+            &neon_xhigh,
+            "gemini-4-neon"
+        ));
+        assert!(!should_show_served_model_badge(
+            &neon_xhigh,
+            "gemini-4-neon-xhigh"
+        ));
+        assert!(!should_show_served_model_badge(
+            &ModelIdentity {
+                id: String::new(),
+                display_name: "Gemini 4 Neon".to_string(),
+                effort: None,
+            },
+            "gemini-4-neon"
+        ));
+
+        let parens_effort_model = ModelIdentity {
+            id: "gemini-4-neon".to_string(),
+            display_name: "Gemini 4 Neon (XHigh)".to_string(),
+            effort: None,
+        };
+        assert!(!should_show_served_model_badge(
+            &parens_effort_model,
+            "gemini-4-neon-xhigh"
+        ));
+        assert!(should_show_served_model_badge(
+            &parens_effort_model,
+            "gemini-4-neon-low"
+        ));
+    }
+
+    #[test]
+    fn resolve_active_served_model_guards_against_model_switch_staleness() {
+        let neon_model = ModelIdentity {
+            id: "gemini-4-neon-xhigh".to_string(),
+            display_name: "Gemini 4 Neon".to_string(),
+            effort: Some("XHigh".to_string()),
+        };
+        assert_eq!(
+            resolve_active_served_model(
+                Some(&neon_model),
+                None,
+                Some("neon-s"),
+                Some("Gemini 4 Neon")
+            ),
+            Some("neon-s".to_string())
+        );
+        assert_eq!(
+            resolve_active_served_model(
+                Some(&neon_model),
+                None,
+                Some("exp-v9"),
+                Some("Gemini 4 Neon")
+            ),
+            Some("exp-v9".to_string())
+        );
+        let orch_neon = ModelIdentity {
+            id: "gemini-pro-orchestrator-neon".to_string(),
+            display_name: "Orchestrator (Neon)".to_string(),
+            effort: None,
+        };
+        assert_eq!(
+            resolve_active_served_model(Some(&orch_neon), None, Some("neon-s"), None),
+            Some("neon-s".to_string())
+        );
+        assert_eq!(
+            resolve_active_served_model(
+                Some(&neon_model),
+                None,
+                Some("gemini-4-hydrogen-d"),
+                Some("Gemini 4 Hydrogen")
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_active_served_model(Some(&neon_model), None, Some("gemini-4-hydrogen-d"), None),
+            None
+        );
+        let too_long = "x".repeat(201);
+        assert_eq!(
+            resolve_active_served_model(Some(&neon_model), None, Some(&too_long), None),
+            None
+        );
+        assert_eq!(
+            resolve_active_served_model(Some(&neon_model), None, Some("   "), None),
+            None
+        );
+    }
 }

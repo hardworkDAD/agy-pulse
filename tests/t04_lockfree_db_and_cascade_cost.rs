@@ -1610,3 +1610,394 @@ fn t04_malformed_percent_workspace_uri_in_db_does_not_panic() {
         "CLI output must still read compaction limit from DB:\n{plain}"
     );
 }
+
+#[test]
+fn t04_served_model_badge_from_f19_and_non_redundant_standard_model() {
+    let env = IsolatedEnv::new();
+    fs::write(
+        env.global_cfg_dir.join("agy-pulse.config.json"),
+        serde_json::json!({
+            "language": "en",
+            "display": {
+                "showContextMonitor": true,
+                "quotaStyle": "none"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let conv_dir = env.data_dir.join("conversations");
+    fs::create_dir_all(&conv_dir).unwrap();
+
+    // Case 1: Neon with f1.f19 = "neon-s" and f1.f21 = "Gemini 4 Neon" -> displays [neon-s]
+    let conv_neon = "conv-served-neon-01";
+    {
+        let conn = Connection::open(conv_dir.join(format!("{conv_neon}.db"))).unwrap();
+        conn.execute(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
+            [],
+        )
+        .unwrap();
+        let blob = build_gen_metadata_blob(&[GenEntrySpec {
+            system_prompt_tokens: 1_000,
+            raw_input_tokens: 10_000,
+            output_tokens: 500,
+            cache_read_tokens: 5_000,
+            ttft_sec: Some((0, 300_000_000)),
+            stream_sec: Some((2, 0)),
+            display_name: Some("Gemini 4 Neon"),
+            raw_model: Some("neon-s"),
+            kvs: &[("last_step_index", "1")],
+            step_indices: &[1],
+        }]);
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
+            params![1i64, blob],
+        )
+        .unwrap();
+    }
+
+    let stdin_neon = serde_json::json!({
+        "conversation_id": conv_neon,
+        "model": {
+            "id": "gemini-4-neon-xhigh",
+            "display_name": "Gemini 4 Neon",
+            "effort": "XHigh"
+        },
+        "context_window": {
+            "context_window_size": 1_000_000,
+            "current_usage": { "input_tokens": 100_000, "output_tokens": 500 }
+        }
+    })
+    .to_string();
+    let (code_n, out_n, err_n) = env.run_stdin(&stdin_neon, &[("COLUMNS", "140")]);
+    assert_eq!(code_n, 0, "stderr: {err_n}");
+    let plain_n = strip_ansi(&out_n);
+    assert!(
+        plain_n.contains("Gemini 4 Neon (XHigh) [neon-s]"),
+        "expected served model badge [neon-s] in statusline:\n{plain_n}"
+    );
+
+    // Case 2: Standard Claude Sonnet 4.6 with matching f1.f19 = "claude-sonnet-4-6" -> no redundant badge
+    let conv_claude = "conv-served-claude-01";
+    {
+        let conn = Connection::open(conv_dir.join(format!("{conv_claude}.db"))).unwrap();
+        conn.execute(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
+            [],
+        )
+        .unwrap();
+        let blob = build_gen_metadata_blob(&[GenEntrySpec {
+            system_prompt_tokens: 1_000,
+            raw_input_tokens: 10_000,
+            output_tokens: 400,
+            cache_read_tokens: 5_000,
+            ttft_sec: Some((0, 300_000_000)),
+            stream_sec: Some((2, 0)),
+            display_name: Some("Claude Sonnet 4.6"),
+            raw_model: Some("claude-sonnet-4-6"),
+            kvs: &[("last_step_index", "1")],
+            step_indices: &[1],
+        }]);
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
+            params![1i64, blob],
+        )
+        .unwrap();
+    }
+
+    let stdin_claude = serde_json::json!({
+        "conversation_id": conv_claude,
+        "model": {
+            "id": "claude-sonnet-4-6",
+            "display_name": "Claude Sonnet 4.6"
+        },
+        "context_window": {
+            "context_window_size": 200_000,
+            "current_usage": { "input_tokens": 20_000, "output_tokens": 400 }
+        }
+    })
+    .to_string();
+    let (code_c, out_c, err_c) = env.run_stdin(&stdin_claude, &[("COLUMNS", "140")]);
+    assert_eq!(code_c, 0, "stderr: {err_c}");
+    let plain_c = strip_ansi(&out_c);
+    assert!(
+        plain_c.contains("Claude Sonnet 4.6") && !plain_c.contains("[claude-sonnet-4-6]"),
+        "standard matching f1.f19 must not render redundant badge:\n{plain_c}"
+    );
+}
+
+#[test]
+fn t04_served_model_lightweight_row_and_child_isolation() {
+    let env = IsolatedEnv::new();
+    fs::write(
+        env.global_cfg_dir.join("agy-pulse.config.json"),
+        serde_json::json!({
+            "language": "en",
+            "display": {
+                "showContextMonitor": true,
+                "quotaStyle": "none"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let conv_dir = env.data_dir.join("conversations");
+    fs::create_dir_all(&conv_dir).unwrap();
+    let main_id = "conv-served-main-light";
+    let child_id = "conv-served-child-bleed";
+
+    // Main DB: lightweight gen_metadata row with ONLY f1.f19 = "neon-ss" (no f21, no f4 token usage)
+    {
+        let conn = Connection::open(conv_dir.join(format!("{main_id}.db"))).unwrap();
+        conn.execute(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
+            [],
+        )
+        .unwrap();
+        let f1 = pb_str(19, "neon-ss");
+        let blob = pb_bytes(1, &f1);
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
+            params![1i64, blob],
+        )
+        .unwrap();
+    }
+
+    // Child subagent DB: newer/richer row with f1.f19 = "gemini-4-hydrogen-d"
+    {
+        let conn = Connection::open(conv_dir.join(format!("{child_id}.db"))).unwrap();
+        conn.execute(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
+            [],
+        )
+        .unwrap();
+        let blob = build_gen_metadata_blob(&[GenEntrySpec {
+            system_prompt_tokens: 500,
+            raw_input_tokens: 8_000,
+            output_tokens: 600,
+            cache_read_tokens: 4_000,
+            ttft_sec: Some((0, 200_000_000)),
+            stream_sec: Some((2, 0)),
+            display_name: Some("Gemini 4 Hydrogen"),
+            raw_model: Some("gemini-4-hydrogen-d"),
+            kvs: &[("parent_cascade_id", main_id), ("root_cascade_id", main_id)],
+            step_indices: &[],
+        }]);
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
+            params![1i64, blob],
+        )
+        .unwrap();
+    }
+
+    let stdin_payload = serde_json::json!({
+        "conversation_id": main_id,
+        "model": {
+            "id": "gemini-4-neon-xhigh",
+            "display_name": "Gemini 4 Neon",
+            "effort": "XHigh"
+        },
+        "context_window": {
+            "context_window_size": 1_000_000,
+            "current_usage": { "input_tokens": 50_000, "output_tokens": 200 }
+        }
+    })
+    .to_string();
+    let (code, out, err) = env.run_stdin(&stdin_payload, &[("COLUMNS", "140")]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let plain = strip_ansi(&out);
+    assert!(
+        plain.contains("[neon-ss]"),
+        "expected lightweight main f1.f19 [neon-ss] to be extracted:\n{plain}"
+    );
+    assert!(
+        !plain.contains("gemini-4-hydrogen-d"),
+        "child subagent f1.f19 must never bleed into main statusline:\n{plain}"
+    );
+}
+
+#[test]
+fn t04_served_model_switch_anti_staleness_guard() {
+    let env = IsolatedEnv::new();
+    fs::write(
+        env.global_cfg_dir.join("agy-pulse.config.json"),
+        serde_json::json!({
+            "language": "en",
+            "display": {
+                "showContextMonitor": true,
+                "quotaStyle": "none"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let conv_dir = env.data_dir.join("conversations");
+    fs::create_dir_all(&conv_dir).unwrap();
+    let conv_id = "conv-served-switch-01";
+    {
+        let conn = Connection::open(conv_dir.join(format!("{conv_id}.db"))).unwrap();
+        conn.execute(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
+            [],
+        )
+        .unwrap();
+        let blob = build_gen_metadata_blob(&[GenEntrySpec {
+            system_prompt_tokens: 1_000,
+            raw_input_tokens: 15_000,
+            output_tokens: 500,
+            cache_read_tokens: 5_000,
+            ttft_sec: Some((0, 300_000_000)),
+            stream_sec: Some((2, 0)),
+            display_name: Some("Gemini 4 Hydrogen"),
+            raw_model: Some("gemini-4-hydrogen-d"),
+            kvs: &[("last_step_index", "1")],
+            step_indices: &[1],
+        }]);
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
+            params![1i64, blob],
+        )
+        .unwrap();
+    }
+
+    // User just switched model in UI to Neon XHigh before sending a new turn
+    let stdin_payload = serde_json::json!({
+        "conversation_id": conv_id,
+        "model": {
+            "id": "gemini-4-neon-xhigh",
+            "display_name": "Gemini 4 Neon",
+            "effort": "XHigh"
+        },
+        "context_window": {
+            "context_window_size": 1_000_000,
+            "current_usage": { "input_tokens": 50_000, "output_tokens": 0 }
+        }
+    })
+    .to_string();
+    let (code, out, err) = env.run_stdin(&stdin_payload, &[("COLUMNS", "140")]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let plain = strip_ansi(&out);
+    assert!(
+        plain.contains("Gemini 4 Neon (XHigh)"),
+        "expected active UI model label:\n{plain}"
+    );
+    assert!(
+        !plain.contains("gemini-4-hydrogen-d"),
+        "stale pre-switch DB f1.f19 must not appear after model switch:\n{plain}"
+    );
+}
+
+#[test]
+fn t04_served_model_persisted_in_ledger_raw_model_and_queryable_by_stats() {
+    let env = IsolatedEnv::new();
+    fs::write(
+        env.global_cfg_dir.join("agy-pulse.config.json"),
+        serde_json::json!({
+            "language": "en",
+            "display": {
+                "showContextMonitor": true,
+                "quotaStyle": "none"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let conv_dir = env.data_dir.join("conversations");
+    fs::create_dir_all(&conv_dir).unwrap();
+    let conv_id = "conv-served-ledger-01";
+    {
+        let conn = Connection::open(conv_dir.join(format!("{conv_id}.db"))).unwrap();
+        conn.execute(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
+            [],
+        )
+        .unwrap();
+        let blob = build_gen_metadata_blob(&[GenEntrySpec {
+            system_prompt_tokens: 1_000,
+            raw_input_tokens: 12_000,
+            output_tokens: 800,
+            cache_read_tokens: 6_000,
+            ttft_sec: Some((0, 250_000_000)),
+            stream_sec: Some((2, 0)),
+            display_name: Some("Gemini 4 Neon"),
+            raw_model: Some("neon-s"),
+            kvs: &[("last_step_index", "1")],
+            step_indices: &[1],
+        }]);
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
+            params![1i64, blob],
+        )
+        .unwrap();
+    }
+
+    let stdin_payload = serde_json::json!({
+        "conversation_id": conv_id,
+        "model": {
+            "id": "gemini-4-neon-xhigh",
+            "display_name": "Gemini 4 Neon",
+            "effort": "XHigh"
+        },
+        "context_window": {
+            "context_window_size": 1_000_000,
+            "current_usage": { "input_tokens": 12_000, "output_tokens": 800 }
+        }
+    })
+    .to_string();
+    let (code, _out, err) = env.run_stdin(&stdin_payload, &[("COLUMNS", "140")]);
+    assert_eq!(code, 0, "stderr: {err}");
+
+    let ledger_path = env.data_dir.join("agy-pulse-ledger.sqlite");
+    assert!(
+        ledger_path.is_file(),
+        "expected ledger sqlite at {}",
+        ledger_path.display()
+    );
+    {
+        let lconn = Connection::open(&ledger_path).unwrap();
+        let (model, raw_model): (String, Option<String>) = lconn
+            .query_row(
+                "SELECT model, raw_model FROM telemetry_steps WHERE conversation_id = ?1 LIMIT 1",
+                params![conv_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(model, "Neon");
+        assert_eq!(raw_model.as_deref(), Some("neon-s"));
+    }
+
+    let stats_out = Command::new(agy_pulse_bin())
+        .current_dir(&env.workspace_dir)
+        .env("HOME", &env.home_dir)
+        .env("USERPROFILE", &env.home_dir)
+        .env("XDG_DATA_HOME", env.home_dir.join(".local/share"))
+        .env("XDG_CONFIG_HOME", &env.xdg_cfg_dir)
+        .env("APPDATA", &env.app_data_dir)
+        .env("AppData", &env.app_data_dir)
+        .env("LOCALAPPDATA", &env.local_app_data_dir)
+        .env("LocalAppData", &env.local_app_data_dir)
+        .env("AGY_PULSE_DATA_DIR", &env.data_dir)
+        .env("AGY_PULSE_GLOBAL_CONFIG_DIR", &env.global_cfg_dir)
+        .env("AGY_PULSE_NO_DASHBOARD_AUTOSTART", "1")
+        .env("AGY_PULSE_DISABLE_UPDATE_CHECK", "1")
+        .args(["stats", "all", "--model", "neon-s", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        stats_out.status.code(),
+        Some(0),
+        "stats stderr: {}",
+        String::from_utf8_lossy(&stats_out.stderr)
+    );
+    let stats_json: serde_json::Value = serde_json::from_slice(&stats_out.stdout).unwrap();
+    assert_eq!(
+        stats_json["summary"]["totalSteps"].as_u64(),
+        Some(1),
+        "expected stats --model neon-s to match the ingested step: {stats_json}"
+    );
+}

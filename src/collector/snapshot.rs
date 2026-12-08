@@ -305,8 +305,31 @@ pub fn merge_live_stdin_into_snapshot(
         out.host.email = live.snapshot.host.email;
     }
 
-    if live.snapshot.model.is_some() {
-        out.model = live.snapshot.model;
+    if let Some(live_model) = live.snapshot.model {
+        let model_changed = out.model.as_ref().is_some_and(|cached_model| {
+            !cached_model.id.eq_ignore_ascii_case(&live_model.id)
+                || !cached_model
+                    .effort
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case(live_model.effort.as_deref().unwrap_or("").trim())
+        });
+        let was_model_none = out.model.is_none();
+        out.model = Some(live_model);
+        if model_changed {
+            out.served_model = None;
+        } else if was_model_none && out.served_model.is_some() {
+            out.served_model = crate::domain::resolve_active_served_model(
+                out.model.as_ref(),
+                out.last_turn_model.as_deref(),
+                out.served_model.as_deref(),
+                None,
+            );
+        }
+    }
+    if live.snapshot.served_model.is_some() {
+        out.served_model = live.snapshot.served_model;
     }
 
     out.workspace.current_dir = live.snapshot.workspace.current_dir;
@@ -606,5 +629,95 @@ mod tests {
         assert_eq!(qf.changed_at_ms, merged_changed.observed_at_ms);
         assert_eq!(qf.spend_since_change_usd, 0.0);
         assert_eq!(qf.steps_since_change, 0);
+    }
+
+    #[test]
+    fn merge_live_stdin_preserves_served_model_on_same_model_and_clears_on_switch() {
+        use crate::domain::ModelIdentity;
+
+        let cached = CollectedStatuslineSnapshot {
+            schema_version: COLLECTOR_SNAPSHOT_SCHEMA_VERSION,
+            updated_at_ms: 1_999_999_000_000,
+            conversation_key: "conv-served".to_string(),
+            workspace_dir: PathBuf::from("/tmp/proj-a"),
+            enabled: true,
+            snapshot: PulseSnapshot {
+                has_conversation_identity: true,
+                model: Some(ModelIdentity {
+                    id: "gemini-4-neon-xhigh".to_string(),
+                    display_name: "Gemini 4 Neon (XHigh)".to_string(),
+                    effort: Some("XHigh".to_string()),
+                }),
+                served_model: Some("neon-s".to_string()),
+                ..Default::default()
+            },
+            config: PulseConfig::default(),
+        };
+
+        let same_model_stdin = serde_json::json!({
+            "conversation_id": "conv-served",
+            "model": {
+                "id": "GEMINI-4-NEON-XHIGH",
+                "display_name": "Gemini 4 Neon (XHigh)",
+                "effort": "xhigh"
+            }
+        })
+        .to_string();
+        let merged_same =
+            merge_live_stdin_into_snapshot(&cached, &same_model_stdin, Path::new("/tmp/proj-a"));
+        assert_eq!(merged_same.served_model.as_deref(), Some("neon-s"));
+
+        let effort_changed_stdin = serde_json::json!({
+            "conversation_id": "conv-served",
+            "model": {
+                "id": "gemini-4-neon-xhigh",
+                "display_name": "Gemini 4 Neon (Low)",
+                "effort": "Low"
+            }
+        })
+        .to_string();
+        let merged_effort_changed = merge_live_stdin_into_snapshot(
+            &cached,
+            &effort_changed_stdin,
+            Path::new("/tmp/proj-a"),
+        );
+        assert_eq!(merged_effort_changed.served_model, None);
+
+        let switched_model_stdin = serde_json::json!({
+            "conversation_id": "conv-served",
+            "model": {
+                "id": "gemini-4-hydrogen-xhigh",
+                "display_name": "Gemini 4 Hydrogen (XHigh)",
+                "effort": "XHigh"
+            }
+        })
+        .to_string();
+        let merged_switched = merge_live_stdin_into_snapshot(
+            &cached,
+            &switched_model_stdin,
+            Path::new("/tmp/proj-a"),
+        );
+        assert_eq!(merged_switched.served_model, None);
+
+        let cached_no_model = CollectedStatuslineSnapshot {
+            schema_version: COLLECTOR_SNAPSHOT_SCHEMA_VERSION,
+            updated_at_ms: 1_999_999_000_000,
+            conversation_key: "conv-served-none".to_string(),
+            workspace_dir: PathBuf::from("/tmp/proj-a"),
+            enabled: true,
+            snapshot: PulseSnapshot {
+                has_conversation_identity: true,
+                model: None,
+                served_model: Some("gemini-4-hydrogen-d".to_string()),
+                ..Default::default()
+            },
+            config: PulseConfig::default(),
+        };
+        let merged_cross_family = merge_live_stdin_into_snapshot(
+            &cached_no_model,
+            &same_model_stdin,
+            Path::new("/tmp/proj-a"),
+        );
+        assert_eq!(merged_cross_family.served_model, None);
     }
 }

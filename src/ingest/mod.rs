@@ -348,6 +348,12 @@ impl HostReader {
             &resolved_perf.models,
             &session_last_active_ms,
         );
+        parsed.snapshot.served_model = crate::domain::resolve_active_served_model(
+            parsed.snapshot.model.as_ref(),
+            parsed.snapshot.last_turn_model.as_deref(),
+            resolved_perf.main_served_model.as_deref(),
+            resolved_perf.main_served_model_display.as_deref(),
+        );
         timings.db_perf_ms = t_db_perf.elapsed().as_millis() as u64;
 
         set_stage(Stage::IngestCascade);
